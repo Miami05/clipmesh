@@ -176,9 +176,98 @@ pub fn device_name() -> String {
         .to_owned()
 }
 
+/// Held while this device's engine runs: a second `clipd sync`, `clipd pair` or
+/// tray app on the same device would fight over the same device key.
+pub struct Lock {
+    _file: fs::File,
+}
+
+/// Takes the device lock, or fails if another clipmesh is running here.
+pub fn lock(dir: &Path) -> anyhow::Result<Lock> {
+    let path = dir.join("clipmesh.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Lock { _file: file }),
+        Err(fs::TryLockError::WouldBlock) => anyhow::bail!(
+            "clipmesh is already running on this device (clipd sync, clipd pair or the app) - stop it first"
+        ),
+        Err(fs::TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("cannot lock {}", path.display()))
+        }
+    }
+}
+
+/// Per-device settings (the tray app's checkboxes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// "Also sync passwords".
+    pub passwords: bool,
+}
+
+impl Settings {
+    const FILE: &str = "settings.txt";
+
+    /// Reads the settings; missing file or unknown lines = defaults.
+    pub fn load(dir: &Path) -> anyhow::Result<Self> {
+        let path = dir.join(Self::FILE);
+        let text = match fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+        };
+        Ok(Self::parse(&text))
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut s = Self::default();
+        for line in text.lines() {
+            if let Some(v) = line.trim().strip_prefix("passwords=") {
+                s.passwords = v.trim() == "on";
+            }
+        }
+        s
+    }
+
+    /// Writes the settings (owner-only file).
+    pub fn save(&self, dir: &Path) -> anyhow::Result<()> {
+        let on = if self.passwords { "on" } else { "off" };
+        write_private(&dir.join(Self::FILE), &format!("passwords={on}\n"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn second_instance_is_refused() {
+        let dir = std::env::temp_dir().join(format!("clipmesh-lock-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let first = lock(&dir).unwrap();
+        let err = lock(&dir).err().expect("second lock must fail");
+        assert!(format!("{err:#}").contains("already running"), "{err:#}");
+        drop(first);
+        assert!(lock(&dir).is_ok(), "free again once the first one stopped");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_round_trip_and_defaults() {
+        assert_eq!(Settings::parse(""), Settings::default());
+        assert!(Settings::parse("passwords=on\n").passwords);
+        assert!(!Settings::parse("passwords=yes\njunk\n").passwords);
+        let dir = std::env::temp_dir().join(format!("clipmesh-set-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(Settings::load(&dir).unwrap(), Settings::default());
+        Settings { passwords: true }.save(&dir).unwrap();
+        assert!(Settings::load(&dir).unwrap().passwords);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn id(n: u8) -> EndpointId {
         SecretKey::from_bytes(&[n; 32]).public()
