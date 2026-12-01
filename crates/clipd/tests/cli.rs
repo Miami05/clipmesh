@@ -1,0 +1,29 @@
+use std::process::Command;
+
+fn clipd(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_clipd"))
+        .args(args)
+        .output()
+        .expect("failed to run clipd")
+}
+
+#[test]
+fn version_flag_prints_version() {
+    let out = clipd(&["--version"]);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "clipd 0.0.1\n");
+}
+
+#[test]
+fn unknown_arg_prints_usage_and_fails() {
+    let out = clipd(&["--bogus"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage: clipd"));
+}
+
+#[test]
+fn no_args_prints_usage_and_fails() {
+    let out = clipd(&[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage: clipd"));
+}
