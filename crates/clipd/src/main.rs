@@ -4,11 +4,13 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::process::ExitCode;
 
+use core_clip::Clipboard;
+use core_clip::sync::{DEFAULT_POLL, run_sync};
 use core_net::{LineReceiver, Node};
 use iroh::EndpointId;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const USAGE: &str = "usage: clipd --version | clipd listen | clipd send <connection-code>";
+const USAGE: &str = "usage: clipd --version | clipd listen | clipd send <connection-code> | clipd sync [<connection-code>]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -23,6 +25,14 @@ async fn main() -> ExitCode {
         ["listen"] => listen().await,
         ["send", code] => match code.parse::<EndpointId>() {
             Ok(id) => send(id).await,
+            Err(_) => {
+                eprintln!("invalid connection code");
+                return ExitCode::from(1);
+            }
+        },
+        ["sync"] => sync_wait().await,
+        ["sync", code] => match code.parse::<EndpointId>() {
+            Ok(id) => sync_connect(id).await,
             Err(_) => {
                 eprintln!("invalid connection code");
                 return ExitCode::from(1);
@@ -101,6 +111,69 @@ async fn send(id: EndpointId) -> anyhow::Result<()> {
     tx.finish().await?;
     node.close().await;
     Ok(())
+}
+
+/// The real system clipboard (text only).
+struct SystemClipboard(arboard::Clipboard);
+
+impl SystemClipboard {
+    fn open() -> anyhow::Result<Self> {
+        Ok(Self(arboard::Clipboard::new().map_err(|e| {
+            anyhow::anyhow!("cannot open the clipboard: {e}")
+        })?))
+    }
+}
+
+impl Clipboard for SystemClipboard {
+    fn get_text(&mut self) -> anyhow::Result<Option<String>> {
+        match self.0.get_text() {
+            Ok(t) => Ok(Some(t)),
+            Err(arboard::Error::ContentNotAvailable) => Ok(None),
+            Err(e) => Err(anyhow::anyhow!("cannot read the clipboard: {e}")),
+        }
+    }
+
+    fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
+        self.0
+            .set_text(text.to_owned())
+            .map_err(|e| anyhow::anyhow!("cannot write the clipboard: {e}"))
+    }
+}
+
+/// Waits for a peer, then keeps both clipboards in sync. Accepts the next peer
+/// after one leaves.
+async fn sync_wait() -> anyhow::Result<()> {
+    let node = Node::bind(true).await?;
+    eprintln!("connecting to the network...");
+    node.online().await?;
+    writeln!(std::io::stdout(), "connection code: {}", node.id())?;
+    eprintln!("waiting for the other computer: run  clipd sync <code>  there");
+    while let Some(pending) = node.accept().await {
+        match pending.clip_channel().await {
+            Ok((tx, rx)) => {
+                let peer = tx.peer();
+                eprintln!("syncing with {peer} - copy something on either computer");
+                let clip = SystemClipboard::open()?;
+                match run_sync(clip, tx, rx, DEFAULT_POLL).await {
+                    Ok(()) => eprintln!("stopped syncing with {peer}"),
+                    Err(e) => eprintln!("sync with {peer} ended: {e:#}"),
+                }
+            }
+            Err(e) => eprintln!("connection failed: {e:#}"),
+        }
+    }
+    Ok(())
+}
+
+/// Connects to a waiting peer and keeps both clipboards in sync.
+async fn sync_connect(id: EndpointId) -> anyhow::Result<()> {
+    let clip = SystemClipboard::open()?;
+    let node = Node::bind(true).await?;
+    let (tx, rx) = node.connect_clip(id).await?;
+    eprintln!("syncing - copy something on either computer (Ctrl+C here to stop)");
+    let result = run_sync(clip, tx, rx, DEFAULT_POLL).await;
+    node.close().await;
+    result
 }
 
 #[cfg(test)]

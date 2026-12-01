@@ -54,3 +54,16 @@ fn send_with_invalid_code_fails() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("invalid connection code"));
 }
+
+#[test]
+fn sync_with_invalid_code_fails() {
+    let out = clipd(&["sync", "not-a-real-code"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid connection code"));
+}
+
+#[test]
+fn usage_lists_sync() {
+    let out = clipd(&["--bogus"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("clipd sync"));
+}
