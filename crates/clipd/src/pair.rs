@@ -76,8 +76,13 @@ pub async fn host() -> anyhow::Result<()> {
         while let Some(pending) = node.accept().await {
             match node.pair_host(pending, &pin, &name).await {
                 Ok(peer) => return Ok(peer),
+                // A paired device trying to sync with us is not a guess.
+                Err(e) if format!("{e:#}").contains("not a pairing request") => {}
                 Err(e) => {
-                    eprintln!("pairing attempt failed: {e:#}");
+                    eprintln!(
+                        "pairing attempt failed: {}",
+                        crate::printable(&format!("{e:#}"))
+                    );
                     failed += 1;
                     if failed >= MAX_FAILED {
                         bail!("too many failed attempts - run  clipd pair  again for a new code");
@@ -155,7 +160,10 @@ async fn search_and_join(
             // A wrong code is final: do not burn guesses on other devices.
             Err(e) if format!("{e:#}").contains("wrong pairing code") => return Err(e),
             Err(e) => {
-                eprintln!("could not pair with that device: {e:#}");
+                eprintln!(
+                    "could not pair with that device: {}",
+                    crate::printable(&format!("{e:#}"))
+                );
                 if tried.len() >= MAX_DEVICES {
                     bail!(
                         "tried {MAX_DEVICES} devices without success - run  clipd pair  again on the other device"
