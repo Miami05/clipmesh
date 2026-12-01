@@ -272,8 +272,10 @@ async fn send_now(
     out.tx.send_clip(text, sensitive).await
 }
 
-/// A new copy marked sensitive: sent as a password only if passwords are on;
-/// either way recorded as seen, so it is never sent later as normal text.
+/// A new copy marked sensitive: sent as a password only if passwords are on and
+/// the peer accepts them; otherwise recorded as seen, so it is never sent later.
+/// While the peer has not answered yet (first moments of a session) it is left
+/// unrecorded, so it goes out on a later tick once the answer is there.
 async fn sensitive_copy(
     text: &str,
     guard: &mut LoopGuard,
@@ -285,6 +287,8 @@ async fn sensitive_copy(
     if out.passwords && out.tx.peer_accepts_passwords() {
         eprintln!("sending a password (cleared on the other device after 30 s)");
         send_now(text, true, guard, out).await
+    } else if out.passwords && !out.tx.peer_answered() {
+        Ok(()) // look again on the next tick
     } else if out.passwords {
         guard.local_change(text);
         eprintln!(

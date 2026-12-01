@@ -229,7 +229,7 @@ async fn password_moves_when_both_opt_in_and_is_cleared() -> anyhow::Result<()> 
         clip_b.clone().is_sensitive(),
         "B must write it marked as a password"
     );
-    // Not echoed back as normal text, and cleared on B after the time limit.
+    // Cleared on B after the time limit; A keeps its own copy.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(
         clip_b.clone().get_text()?,
@@ -254,7 +254,9 @@ async fn password_moves_when_both_opt_in_and_is_cleared() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
-async fn receiver_without_opt_in_drops_passwords() -> anyhow::Result<()> {
+async fn receiver_without_opt_in_never_gets_passwords() -> anyhow::Result<()> {
+    // B said "no passwords", so A refuses to send it (the receiver's own check
+    // is a second line of defence that this test does not reach).
     let clip_a = MemClipboard::default();
     let clip_b = MemClipboard::default();
     let (tasks, node_a) = pair_up(

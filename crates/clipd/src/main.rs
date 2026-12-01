@@ -293,10 +293,13 @@ impl Clipboard for SystemClipboard {
     }
 
     fn clear(&mut self) -> anyhow::Result<()> {
-        self.secret = None;
+        // Forget the password only once it is really gone, so the exit wipe can
+        // still try if this fails.
         self.cb
             .clear()
-            .map_err(|e| anyhow::anyhow!("cannot clear the clipboard: {e}"))
+            .map_err(|e| anyhow::anyhow!("cannot clear the clipboard: {e}"))?;
+        self.secret = None;
+        Ok(())
     }
 }
 

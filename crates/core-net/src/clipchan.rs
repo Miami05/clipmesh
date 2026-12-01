@@ -2,7 +2,7 @@
 //! carrying framed clipboard text in both directions.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use anyhow::{Context, anyhow, bail};
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
@@ -26,6 +26,11 @@ const KIND_PASSWORD: char = 'p';
 /// Settings frame: `a1` = "I accept passwords", `a0` = "I do not".
 const KIND_ACCEPTS: char = 'a';
 
+/// What the peer said about passwords.
+const PEER_UNKNOWN: u8 = 0;
+const PEER_NO: u8 = 1;
+const PEER_YES: u8 = 2;
+
 /// The largest clip text that fits in one frame (after its kind tag).
 pub const MAX_CLIP: usize = crate::frame::MAX_FRAME - 1;
 
@@ -42,7 +47,7 @@ pub struct ClipTx {
     conn: Connection,
     send: SendStream,
     /// Set by the receiving half when the peer says it accepts passwords.
-    peer_accepts: Arc<AtomicBool>,
+    peer_accepts: Arc<AtomicU8>,
 }
 
 /// A handle to a clip connection, kept to learn how it ended.
@@ -65,7 +70,7 @@ impl ClipLink {
 /// Receiving half of a clip channel.
 pub struct ClipRx {
     recv: RecvStream,
-    peer_accepts: Arc<AtomicBool>,
+    peer_accepts: Arc<AtomicU8>,
 }
 
 impl Node {
@@ -158,7 +163,12 @@ impl ClipTx {
 
     /// True once the peer announced that it accepts passwords.
     pub fn peer_accepts_passwords(&self) -> bool {
-        self.peer_accepts.load(Ordering::SeqCst)
+        self.peer_accepts.load(Ordering::SeqCst) == PEER_YES
+    }
+
+    /// True once the peer said whether it accepts passwords (yes or no).
+    pub fn peer_answered(&self) -> bool {
+        self.peer_accepts.load(Ordering::SeqCst) != PEER_UNKNOWN
     }
 
     /// Sends one clip; `sensitive` marks it as a password (bounded). A password is
@@ -197,7 +207,8 @@ impl ClipRx {
                 return Ok(None);
             };
             if let Some(flag) = frame.strip_prefix(KIND_ACCEPTS) {
-                self.peer_accepts.store(flag == "1", Ordering::SeqCst);
+                let v = if flag == "1" { PEER_YES } else { PEER_NO };
+                self.peer_accepts.store(v, Ordering::SeqCst);
                 continue;
             }
             return parse_clip(frame).map(Some);
@@ -206,7 +217,7 @@ impl ClipRx {
 }
 
 fn halves(conn: Connection, send: SendStream, recv: RecvStream) -> (ClipTx, ClipRx) {
-    let peer_accepts = Arc::new(AtomicBool::new(false));
+    let peer_accepts = Arc::new(AtomicU8::new(PEER_UNKNOWN));
     (
         ClipTx {
             conn,
