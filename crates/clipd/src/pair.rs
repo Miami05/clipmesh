@@ -24,11 +24,18 @@ const BEACON_PREFIX: &str = "clipmesh-pair/0 ";
 const HOST_WINDOW: Duration = Duration::from_secs(5 * 60);
 /// How long the joiner listens for a waiting device on the network.
 const SEARCH_WINDOW: Duration = Duration::from_secs(30);
-/// Wrong codes allowed before the waiting device gives up (one guess each).
-const MAX_WRONG: u32 = 3;
+/// Failed attempts allowed before the waiting device gives up. Every failure
+/// counts (not just a clear "wrong code"), so a broken-off attempt cannot be
+/// used as a free guess.
+const MAX_FAILED: u32 = 5;
+/// Devices the joiner tries at most: each costs one guess of its code, so a fake
+/// device on the network announcing many identities gets only a few guesses.
+const MAX_DEVICES: usize = 3;
 
 async fn start_node() -> anyhow::Result<(Node, std::path::PathBuf)> {
     let dir = config::dir()?;
+    // Same device key as sync: two running copies would fight over relay delivery.
+    eprintln!("(stop  clipd sync  on this device while pairing)");
     let node = Node::bind_with(Some(config::device_key(&dir)?), true).await?;
     eprintln!("connecting to the network...");
     node.online().await?;
@@ -65,17 +72,15 @@ pub async fn host() -> anyhow::Result<()> {
     let beacon = tokio::spawn(announce(node.endpoint_id()));
     let name = config::device_name();
     let result = tokio::time::timeout(HOST_WINDOW, async {
-        let mut wrong = 0;
+        let mut failed = 0;
         while let Some(pending) = node.accept().await {
             match node.pair_host(pending, &pin, &name).await {
                 Ok(peer) => return Ok(peer),
                 Err(e) => {
                     eprintln!("pairing attempt failed: {e:#}");
-                    if format!("{e:#}").contains("wrong pairing code") {
-                        wrong += 1;
-                        if wrong >= MAX_WRONG {
-                            bail!("too many wrong codes - run  clipd pair  again for a new code");
-                        }
+                    failed += 1;
+                    if failed >= MAX_FAILED {
+                        bail!("too many failed attempts - run  clipd pair  again for a new code");
                     }
                 }
             }
@@ -149,7 +154,14 @@ async fn search_and_join(
             Ok(peer) => return Ok(peer),
             // A wrong code is final: do not burn guesses on other devices.
             Err(e) if format!("{e:#}").contains("wrong pairing code") => return Err(e),
-            Err(e) => eprintln!("could not pair with that device: {e:#}"),
+            Err(e) => {
+                eprintln!("could not pair with that device: {e:#}");
+                if tried.len() >= MAX_DEVICES {
+                    bail!(
+                        "tried {MAX_DEVICES} devices without success - run  clipd pair  again on the other device"
+                    );
+                }
+            }
         }
     }
 }
