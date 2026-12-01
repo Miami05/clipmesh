@@ -43,3 +43,7 @@
 - [ ] Manual: two terminals on Windows (`listen` / `send <code>`), type lines → they appear.
 - [ ] Push branch, CI green, merge.
 - [ ] Manual (user, later): Mac runs `clipd listen`, Windows runs `clipd send <code>`.
+
+## Deferred (Sol review, 2026-12-01)
+- stdin line size cap and finishing the valid prefix on bad stdin input: stdin is replaced by the real clipboard in Phase 2.
+- Bounded concurrency on the listener: Phase 2 pairing limits connections to paired devices.

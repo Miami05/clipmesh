@@ -3,7 +3,7 @@
 pub mod frame;
 pub mod node;
 
-pub use node::{ALPN, LineReceiver, LineSender, Node};
+pub use node::{ALPN, LineReceiver, LineSender, Node, Pending};
 
 /// Name of this crate.
 pub const CRATE_NAME: &str = "core-net";

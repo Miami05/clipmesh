@@ -1,9 +1,10 @@
 //! clipd — the clipmesh command-line tool and (later) background daemon.
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::process::ExitCode;
 
-use core_net::Node;
+use core_net::{LineReceiver, Node};
 use iroh::EndpointId;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -41,41 +42,58 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Makes peer text safe to print: control characters (including terminal escape
+/// sequences) are shown escaped instead of being executed by the terminal.
+fn printable(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for c in line.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Prints a connection code, then prints every line any sender sends.
 async fn listen() -> anyhow::Result<()> {
     let node = Node::bind(true).await?;
-    eprintln!("connecting to the network…");
-    node.online().await;
-    println!("connection code: {}", node.id());
-    loop {
-        let mut rx = match node.accept().await {
-            Ok(rx) => rx,
-            Err(e) => {
-                eprintln!("connection failed: {e:#}");
-                continue;
-            }
-        };
-        let peer = rx.peer();
-        eprintln!("connected: {peer}");
-        loop {
-            match rx.next().await {
-                Ok(Some(line)) => println!("{line}"),
-                Ok(None) => break,
-                Err(e) => {
-                    eprintln!("receive error: {e:#}");
-                    break;
+    eprintln!("connecting to the network...");
+    node.online().await?;
+    writeln!(std::io::stdout(), "connection code: {}", node.id())?;
+    // Each sender gets its own task, so one slow or silent peer cannot block others.
+    while let Some(pending) = node.accept().await {
+        tokio::spawn(async move {
+            match pending.receiver().await {
+                Ok(rx) => {
+                    if let Err(e) = print_lines(rx).await {
+                        eprintln!("receive error: {e:#}");
+                    }
                 }
+                Err(e) => eprintln!("connection failed: {e:#}"),
             }
-        }
-        eprintln!("disconnected: {peer}");
+        });
     }
+    Ok(())
+}
+
+async fn print_lines(mut rx: LineReceiver) -> anyhow::Result<()> {
+    let peer = rx.peer();
+    eprintln!("connected: {peer}");
+    while let Some(line) = rx.next().await? {
+        // Fallible write: a closed stdout pipe ends this peer instead of panicking.
+        writeln!(std::io::stdout().lock(), "{}", printable(&line))?;
+    }
+    eprintln!("disconnected: {peer}");
+    Ok(())
 }
 
 /// Connects to `id` and sends each line typed on stdin.
 async fn send(id: EndpointId) -> anyhow::Result<()> {
     let node = Node::bind(true).await?;
     let mut tx = node.connect(id).await?;
-    eprintln!("connected — type lines, end with Ctrl+Z (Windows) or Ctrl+D (Mac/Linux)");
+    eprintln!("connected - type lines, end with Ctrl+Z (Windows) or Ctrl+D (Mac/Linux)");
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
         tx.send(&line).await?;
@@ -83,4 +101,16 @@ async fn send(id: EndpointId) -> anyhow::Result<()> {
     tx.finish().await?;
     node.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::printable;
+
+    #[test]
+    fn control_chars_are_escaped() {
+        assert_eq!(printable("hi\u{1b}[2Jx"), "hi\\u{1b}[2Jx");
+        assert_eq!(printable("tab\there"), "tab\\there");
+        assert_eq!(printable("wörld 🌍"), "wörld 🌍");
+    }
 }
