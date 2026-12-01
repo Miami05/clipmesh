@@ -1,9 +1,11 @@
 //! clipd — the clipmesh command-line tool and (later) background daemon.
 
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // args_os: never panic on arguments that are not valid Unicode.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [flag] if flag == "--version" => {
             println!("clipd {}", env!("CARGO_PKG_VERSION"));
