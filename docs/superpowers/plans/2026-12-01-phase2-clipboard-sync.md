@@ -89,3 +89,17 @@ Planned in detail when 2a is merged (each gets its own section here, same format
 - [ ] Manual (Mac): copy a password from 1Password / Passwords app → Windows never receives it.
 
 Linux (`x-kde-passwordManagerHint`) comes with Phase 8.
+
+---
+
+## Slice 2e — Optional password sync (decided 2026-12-01)
+
+**Decision (owner):** passwords stay blocked by default, but the user can switch on **"Also sync passwords"**. Only between paired devices (needs 2c).
+
+- **Protocol:** clips get a small envelope instead of bare text: `{ text, sensitive: bool }` (new ALPN version `clipmesh/clip/1`, old peers refused with a clear message).
+- **Sender:** with the setting off → sensitive clips skipped as today. On → sent with `sensitive: true`.
+- **Receiver:** a clip with `sensitive: true` is written **with the markers again** (macOS `org.nspasteboard.ConcealedType`; Windows `ExcludeClipboardContentFromMonitorProcessing` + `CanIncludeInClipboardHistory=0` + `CanUploadToCloudClipboard=0`) so Win+V history and clipboard managers do not keep it, and it is **cleared after 30 s** if the clipboard still holds it.
+- **Setting:** `clipd sync --with-passwords` until the tray app (2d) has a checkbox; stored per device in the config file.
+- [ ] Tests: sensitive clip not sent when off; sent and flagged when on; receiver clears after the timeout (fake clipboard with a short timeout); marker-writing verified live with `clipd check-clipboard` on the receiver.
+
+Order: 2c pairing → 2e password option → 2d tray app + v0.1.
