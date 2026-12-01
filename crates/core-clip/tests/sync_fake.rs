@@ -99,9 +99,10 @@ async fn sensitive_clip_is_never_sent() -> anyhow::Result<()> {
     let node_a = Node::bind(false).await?;
     let addr = node_b.addr();
     let clip_a = MemClipboard::default();
-    let clip_b = MemClipboard::default();
+    let counting_b = Counting::default();
+    let clip_b = counting_b.mem.clone();
 
-    let b_clip = clip_b.clone();
+    let b_clip = counting_b.clone();
     let b_task = tokio::spawn(async move {
         let pending = node_b.accept().await.expect("endpoint is open");
         let (tx, rx) = pending.clip_channel().await?;
@@ -129,6 +130,11 @@ async fn sensitive_clip_is_never_sent() -> anyhow::Result<()> {
         wait_for(&mut clip_b.clone(), "x").await,
         "normal copies still sync"
     );
+    // B must have been written exactly once (with "x"): the secret never arrived,
+    // not even late.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(counting_b.sets.load(Ordering::SeqCst), 1);
+    assert_eq!(clip_b.clone().get_text()?.as_deref(), Some("x"));
 
     a_task.abort();
     b_task.abort();

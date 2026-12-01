@@ -2,10 +2,19 @@
 //!
 //! macOS: pasteboard types from nspasteboard.org (used by 1Password, Bitwarden, KeePassXC).
 //! Windows: clipboard formats that tell clipboard managers and cloud sync to stay away.
+//!
+//! Every "could not tell" path answers *sensitive* (fail closed): a missed normal
+//! copy is harmless, a leaked password is not.
 
 /// True if the clip currently on the system clipboard is marked sensitive.
 pub fn current_clip_is_sensitive() -> bool {
     imp::is_sensitive()
+}
+
+/// A number that changes whenever the system clipboard changes (`None` if unknown).
+/// Used to detect a copy that happened while we were reading.
+pub fn change_token() -> Option<u64> {
+    imp::change_token()
 }
 
 #[cfg(target_os = "macos")]
@@ -20,21 +29,35 @@ mod imp {
     ];
 
     pub fn is_sensitive() -> bool {
-        let pb = NSPasteboard::generalPasteboard();
-        let Some(types) = pb.types() else {
-            return false;
-        };
-        types
-            .iter()
-            .any(|t| MARKERS.contains(&t.to_string().as_str()))
+        // generalPasteboard can be nil in some launch contexts (objc2 then panics):
+        // treat that, and a nil type list, as "cannot tell" = sensitive.
+        std::panic::catch_unwind(|| {
+            objc2::rc::autoreleasepool(|_| {
+                let pb = NSPasteboard::generalPasteboard();
+                match pb.types() {
+                    None => true,
+                    Some(types) => types
+                        .iter()
+                        .any(|t| MARKERS.contains(&t.to_string().as_str())),
+                }
+            })
+        })
+        .unwrap_or(true)
+    }
+
+    pub fn change_token() -> Option<u64> {
+        std::panic::catch_unwind(|| {
+            objc2::rc::autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount() as u64)
+        })
+        .ok()
     }
 }
 
 #[cfg(windows)]
 mod imp {
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-        RegisterClipboardFormatW,
+        CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+        OpenClipboard, RegisterClipboardFormatW,
     };
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
@@ -46,6 +69,7 @@ mod imp {
     /// Sensitive when present with the DWORD value 0.
     const ZERO_MEANS_NO: [&str; 2] = ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"];
 
+    /// Clipboard format id; 0 means registration failed.
     fn format_id(name: &str) -> u32 {
         let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
         // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call.
@@ -54,43 +78,57 @@ mod imp {
 
     fn available(fmt: u32) -> bool {
         // SAFETY: plain query, no pointers involved.
-        fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt) } != 0
+        unsafe { IsClipboardFormatAvailable(fmt) != 0 }
     }
 
     pub fn is_sensitive() -> bool {
-        if EXCLUDE.iter().any(|n| available(format_id(n))) {
-            return true;
+        for name in EXCLUDE {
+            let fmt = format_id(name);
+            if fmt == 0 || available(fmt) {
+                return true; // registration failed (cannot tell) or marker present
+            }
         }
-        ZERO_MEANS_NO
-            .iter()
-            .map(|n| format_id(n))
-            .filter(|f| available(*f))
-            .any(|f| dword_is_zero(f).unwrap_or(true)) // unreadable: fail closed
+        for name in ZERO_MEANS_NO {
+            let fmt = format_id(name);
+            if fmt == 0 {
+                return true;
+            }
+            if available(fmt) && dword_is_zero(fmt).unwrap_or(true) {
+                return true;
+            }
+        }
+        false
     }
 
-    /// Reads a DWORD clipboard format. `None` if the clipboard could not be opened.
+    pub fn change_token() -> Option<u64> {
+        // SAFETY: plain query, no pointers involved.
+        Some(u64::from(unsafe { GetClipboardSequenceNumber() }))
+    }
+
+    /// Reads a DWORD clipboard format. `None` if it could not be read for any reason.
     fn dword_is_zero(fmt: u32) -> Option<bool> {
         for attempt in 0..3u64 {
-            // SAFETY: open/close are paired; the global handle is only read while locked,
-            // and only if it holds at least 4 bytes.
+            // SAFETY: OpenClipboard/CloseClipboard are paired on every path below; the
+            // global handle is only dereferenced while locked and only for 4 bytes after
+            // checking its size.
             unsafe {
                 if OpenClipboard(std::ptr::null_mut()) == 0 {
                     std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
                     continue;
                 }
-                let mut zero = false;
+                let mut result = None;
                 let h = GetClipboardData(fmt);
                 if !h.is_null() {
                     let p = GlobalLock(h) as *const u32;
                     if !p.is_null() {
                         if GlobalSize(h) >= 4 {
-                            zero = p.read_unaligned() == 0;
+                            result = Some(p.read_unaligned() == 0);
                         }
                         GlobalUnlock(h);
                     }
                 }
                 CloseClipboard();
-                return Some(zero);
+                return result;
             }
         }
         None
@@ -102,5 +140,9 @@ mod imp {
     /// Linux marker (`x-kde-passwordManagerHint`) comes with Linux support (Phase 8).
     pub fn is_sensitive() -> bool {
         false
+    }
+
+    pub fn change_token() -> Option<u64> {
+        None
     }
 }

@@ -19,9 +19,16 @@ pub trait Clipboard {
     fn is_sensitive(&mut self) -> bool {
         false
     }
+    /// A number that changes whenever the clipboard changes; `None` if unknown.
+    fn change_token(&mut self) -> Option<u64> {
+        None
+    }
 }
 
 impl<T: Clipboard + ?Sized> Clipboard for &mut T {
+    fn change_token(&mut self) -> Option<u64> {
+        (**self).change_token()
+    }
     fn get_text(&mut self) -> anyhow::Result<Option<String>> {
         (**self).get_text()
     }

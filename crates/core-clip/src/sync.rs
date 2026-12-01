@@ -79,6 +79,11 @@ async fn send_local_change<C: Clipboard>(
     guard: &mut LoopGuard,
     tx: &mut ClipTx,
 ) -> anyhow::Result<()> {
+    // Markers are checked before AND after reading the text, and the change token
+    // must be the same on both sides: a secret replaced (or arriving) mid-read can
+    // never be paired with the "not sensitive" answer of a different clip.
+    let token_before = clip.change_token();
+    let sensitive_before = clip.is_sensitive();
     let text = match clip.get_text() {
         Ok(Some(text)) => text,
         // Empty or non-text: the same text copied later counts as new again.
@@ -89,10 +94,14 @@ async fn send_local_change<C: Clipboard>(
         // Unreadable right now (e.g. locked by another app): try next tick.
         Err(_) => return Ok(()),
     };
+    let sensitive_after = clip.is_sensitive();
+    if token_before != clip.change_token() {
+        return Ok(()); // clipboard changed while reading: look again next tick
+    }
     if !guard.local_change(&text) {
         return Ok(());
     }
-    if clip.is_sensitive() {
+    if sensitive_before || sensitive_after {
         // Marked by a password manager: never leaves this device. Already recorded
         // as seen above, so it will not be sent on a later tick either.
         eprintln!("skipped sensitive clip");
