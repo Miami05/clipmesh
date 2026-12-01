@@ -1,0 +1,67 @@
+# Phase 2 — Desktop Clipboard Sync Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans. Steps use checkbox (`- [ ]`) syntax.
+
+**Goal:** Copy on Windows → paste on the Mac (and back), between paired devices only, password-manager copies skipped. Ends with release **v0.1 alpha**.
+
+**Architecture:** Four slices, each merged and testable on its own:
+- **2a — Sync core:** `core-clip` (clip model, loop guard, `Clipboard` trait + fake) and a two-way clip channel in `core-net`. Real clipboard via `arboard`. CLI: `clipd sync` / `clipd sync <code>`.
+- **2b — Privacy filter:** skip concealed/transient clips (macOS pasteboard types, Windows clipboard formats) before anything is sent.
+- **2c — Pairing:** persistent device key + 6-digit pairing code (SPAKE2) → trusted-peer list; unknown peers are refused. Replaces the long connection code.
+- **2d — Tray app + v0.1:** Tauri tray/menu-bar app around the daemon, start at login, signed builds from CI, GitHub release.
+
+**Tech Stack:** iroh 1.5, tokio, arboard (clipboard), objc2-app-kit (macOS types), windows-sys (Windows formats), spake2 + blake3 (pairing), directories (config dir), Tauri 2 (2d).
+
+**Spec:** `docs/superpowers/specs/2026-12-01-clipmesh-design.md` §5, §6 Phase 2
+
+## Global Constraints
+- Text clips only in Phase 2 (images = later). Max clip = `MAX_FRAME` (1 MiB); bigger clips are skipped with a log line, never truncated.
+- A clip received from a peer must never be sent back (loop guard by BLAKE3 hash of the text).
+- Sensitive clips (2b) are dropped before hashing/sending; nothing about them is logged except "skipped sensitive clip".
+- Unknown peers are refused after 2c; until then the long code is the only access control.
+- All Phase 0/1 rules: fmt, clippy `-D warnings`, CI green on 3 OSes, no panics on peer input.
+
+## Review Focus
+1. Echo loop: A copies → B sets clipboard → B's watcher sees a change → must NOT send it back (2a test).
+2. Same text copied twice in a row → sent once (2a test).
+3. Clipboard holds non-text (image/file) or is empty → ignored, no error spam (2a test with fake).
+4. Password manager copy → never leaves the device (2b test with fake flags; manual on Mac with 1Password/Keychain).
+5. Stranger knows a device's key → connection refused after 2c (2c test).
+
+---
+
+## Slice 2a — Sync core (this slice first)
+
+### Task 1: `core-clip` model and loop guard
+**Produces (`crates/core-clip/src/lib.rs`):**
+- `pub trait Clipboard: Send { fn get_text(&mut self) -> anyhow::Result<Option<String>>; fn set_text(&mut self, text: &str) -> anyhow::Result<()>; }`
+- `pub struct MemClipboard` (fake for tests, `Default`, `Clone` via `Arc<Mutex<Option<String>>>` so two handles see the same clipboard).
+- `pub struct LoopGuard` with `fn local_change(&mut self, text: &str) -> bool` (true = new local copy, should be sent) and `fn applied_remote(&mut self, text: &str)` (remember what we just wrote).
+- [ ] Tests: `new_copy_is_sent`, `same_copy_twice_sent_once`, `remote_clip_is_not_echoed`, `empty_text_is_ignored`.
+- [ ] Implement with `blake3` hashes; commit.
+
+### Task 2: two-way clip channel (`crates/core-net/src/clipchan.rs`)
+**Produces:** `pub const CLIP_ALPN: &[u8] = b"clipmesh/clip/0"`; endpoint accepts both ALPNs; `ClipChannel` over one **bi** stream with `send(&mut self, &str)` / `recv(&mut self) -> Result<Option<String>>` using `frame`; `Node::connect_clip(addr) -> ClipChannel`, `Pending::clip_channel() -> ClipChannel`.
+- [ ] Test `crates/core-net/tests/clip_channel.rs::both_directions`: A sends "a1", B sends "b1", each receives the other's, both close cleanly.
+- [ ] Implement; commit.
+
+### Task 3: sync loop (`crates/core-clip/src/sync.rs`, generic over `Clipboard` + channel halves)
+**Produces:** `pub async fn run_sync<C: Clipboard>(clip: C, tx, rx, poll: Duration) -> anyhow::Result<()>` — polls `get_text` every `poll` (300 ms), sends when `LoopGuard::local_change`, applies received text with `set_text` + `applied_remote`. Ends when the peer closes.
+- [ ] Test `copy_on_a_appears_on_b_and_not_back` with two `MemClipboard`s over a real two-node channel (relay off): set A="x" → B becomes "x" within 2 s; B does not send "x" back.
+- [ ] Implement; commit.
+
+### Task 4: CLI with the real clipboard
+- `clipd sync` → bind, `online()`, print `connection code: …`, accept one peer, run `run_sync` with `arboard`.
+- `clipd sync <code>` → connect, run `run_sync`.
+- `ArboardClipboard` wrapper in `clipd` implementing `Clipboard` (non-text → `Ok(None)`).
+- [ ] CLI tests: `sync_with_invalid_code_fails` (exit 1), usage lists `sync`.
+- [ ] Push PR, CI green, Sol test + Fable check, merge.
+- [ ] **Manual (needs two computers):** Mac `clipd sync`, Windows `clipd sync <code>`; copy on one → Cmd+V/Ctrl+V on the other, both directions.
+
+## Slices 2b–2d
+Planned in detail when 2a is merged (each gets its own section here, same format).
+
+### Deferred from Sol review of 2a (2026-12-01)
+- Partial-frame stall by a malicious peer: 2c pairing refuses unknown peers.
+- Close right after send may drop queued clips: only happens when sync is already ending.
+- Simultaneous copies on both machines within one poll cross and swap (stable, no loop) — revisit with changeCount / GetClipboardSequenceNumber in 2b.
