@@ -186,7 +186,12 @@ impl SystemClipboard {
         for attempt in 0..5u64 {
             match set_marked(self.cb.set(), secret).text(text.to_owned()) {
                 Ok(()) => {
-                    self.secret = secret.then(|| blake3::hash(text.as_bytes()));
+                    // Hash what the clipboard really holds (Windows cuts at NUL),
+                    // so the clean-up on exit recognises it.
+                    self.secret = secret.then(|| {
+                        let now = self.cb.get_text().unwrap_or_else(|_| text.to_owned());
+                        blake3::hash(now.as_bytes())
+                    });
                     return Ok(());
                 }
                 Err(arboard::Error::ClipboardOccupied) => {
@@ -203,12 +208,33 @@ impl SystemClipboard {
     }
 
     /// Clears a received password that is still on the clipboard (sync stopping).
+    /// Retries a few times while another app holds the clipboard.
     fn wipe_secret(&mut self) {
-        let Some(h) = self.secret.take() else { return };
-        if matches!(self.cb.get_text(), Ok(t) if blake3::hash(t.as_bytes()) == h) {
-            let _ = self.cb.clear();
-            eprintln!("cleared the received password from the clipboard");
+        let Some(h) = self.secret else { return };
+        for attempt in 0..5u64 {
+            let token = sensitive::change_token();
+            match self.cb.get_text() {
+                Ok(t) if blake3::hash(t.as_bytes()) == h => {}
+                Ok(_) | Err(arboard::Error::ContentNotAvailable) => {
+                    self.secret = None; // replaced or emptied
+                    return;
+                }
+                Err(_) => {
+                    std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+                    continue;
+                }
+            }
+            if sensitive::change_token() != token {
+                continue; // a new copy arrived: look again
+            }
+            if self.cb.clear().is_ok() {
+                self.secret = None;
+                eprintln!("cleared the received password from the clipboard");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
         }
+        eprintln!("could not clear the received password - clear the clipboard yourself");
     }
 }
 
