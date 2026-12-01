@@ -124,6 +124,14 @@ pub async fn run_sync_with<C: Clipboard>(
                     };
                     if let Err(e) = written {
                         eprintln!("could not write clipboard: {e:#}");
+                        // A half-written password (text on the clipboard, markers
+                        // missing) must not stay there or be sent back as text.
+                        if peer.sensitive
+                            && let Ok(Some(t)) = clip.get_text()
+                            && t == peer.text
+                        {
+                            let _ = clip.clear();
+                        }
                         continue;
                     }
                     // Remember what the clipboard really holds now: the OS may have

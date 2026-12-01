@@ -35,7 +35,7 @@ then other people use it.
 
 **Anti-goals — failure even if it "works"**
 - Clipboard content readable by any server, including ours.
-- Passwords from password managers ever leaving the device.
+- Passwords from password managers leaving the device without the owner's explicit opt-in (2e: `--with-passwords` on BOTH devices; received passwords are excluded from clipboard history and cleared after 30 s; they never enter clipmesh history in Phase 7).
 - Tricks that get the app banned from App Store / Play Store
   (background-audio hacks, AccessibilityService clipboard spying).
 - Built on employer time/equipment in a way that clouds ownership.
