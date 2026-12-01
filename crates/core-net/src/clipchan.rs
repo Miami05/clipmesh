@@ -1,6 +1,9 @@
 //! Two-way clip channel: one QUIC bi-directional stream per connection,
 //! carrying framed clipboard text in both directions.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::{Context, anyhow, bail};
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use iroh::{EndpointAddr, EndpointId};
@@ -20,6 +23,8 @@ const HELLO: &str = "clipmesh-clip-hello/1";
 /// Kind tags: the first character of every clip frame.
 const KIND_TEXT: char = 't';
 const KIND_PASSWORD: char = 'p';
+/// Settings frame: `a1` = "I accept passwords", `a0` = "I do not".
+const KIND_ACCEPTS: char = 'a';
 
 /// The largest clip text that fits in one frame (after its kind tag).
 pub const MAX_CLIP: usize = crate::frame::MAX_FRAME - 1;
@@ -36,6 +41,8 @@ pub struct Clip {
 pub struct ClipTx {
     conn: Connection,
     send: SendStream,
+    /// Set by the receiving half when the peer says it accepts passwords.
+    peer_accepts: Arc<AtomicBool>,
 }
 
 /// A handle to a clip connection, kept to learn how it ended.
@@ -58,6 +65,7 @@ impl ClipLink {
 /// Receiving half of a clip channel.
 pub struct ClipRx {
     recv: RecvStream,
+    peer_accepts: Arc<AtomicBool>,
 }
 
 impl Node {
@@ -77,7 +85,7 @@ impl Node {
             send.write_all(&frame::encode(HELLO)?)
                 .await
                 .context("could not greet peer")?;
-            anyhow::Ok((ClipTx { conn, send }, ClipRx { recv }))
+            anyhow::Ok(halves(conn, send, recv))
         })
         .await
         .map_err(|_| anyhow!("connecting timed out after {HANDSHAKE_TIMEOUT:?}"))?
@@ -111,7 +119,7 @@ impl Pending {
                 Some(h) if h == HELLO => {}
                 _ => bail!("peer sent an unexpected greeting"),
             }
-            anyhow::Ok((ClipTx { conn, send }, ClipRx { recv }))
+            anyhow::Ok(halves(conn, send, recv))
         })
         .await
         .map_err(|_| anyhow!("handshake timed out after {HANDSHAKE_TIMEOUT:?}"))?
@@ -141,10 +149,30 @@ impl ClipTx {
         self.send_clip(text, false).await
     }
 
-    /// Sends one clip; `sensitive` marks it as a password (bounded).
+    /// Tells the peer whether this device accepts passwords. Until the peer has
+    /// said yes, [`ClipTx::send_clip`] refuses to send it one.
+    pub async fn announce(&mut self, accept_passwords: bool) -> anyhow::Result<()> {
+        let flag = if accept_passwords { '1' } else { '0' };
+        self.write(&format!("{KIND_ACCEPTS}{flag}")).await
+    }
+
+    /// True once the peer announced that it accepts passwords.
+    pub fn peer_accepts_passwords(&self) -> bool {
+        self.peer_accepts.load(Ordering::SeqCst)
+    }
+
+    /// Sends one clip; `sensitive` marks it as a password (bounded). A password is
+    /// refused (error, nothing sent) unless the peer said it accepts passwords.
     pub async fn send_clip(&mut self, text: &str, sensitive: bool) -> anyhow::Result<()> {
+        if sensitive && !self.peer_accepts_passwords() {
+            bail!("the other device does not accept passwords");
+        }
         let kind = if sensitive { KIND_PASSWORD } else { KIND_TEXT };
-        let bytes = frame::encode(&format!("{kind}{text}"))?;
+        self.write(&format!("{kind}{text}")).await
+    }
+
+    async fn write(&mut self, frame_text: &str) -> anyhow::Result<()> {
+        let bytes = frame::encode(frame_text)?;
         timeout(IO_TIMEOUT, self.send.write_all(&bytes))
             .await
             .map_err(|_| anyhow!("send timed out after {IO_TIMEOUT:?}"))?
@@ -164,11 +192,29 @@ impl ClipRx {
     /// An error means the connection broke (or the peer sent a bad frame).
     /// Not cancel-safe: drive it from its own task.
     pub async fn recv(&mut self) -> anyhow::Result<Option<Clip>> {
-        let Some(frame) = frame::read_frame(&mut self.recv).await? else {
-            return Ok(None);
-        };
-        parse_clip(frame).map(Some)
+        loop {
+            let Some(frame) = frame::read_frame(&mut self.recv).await? else {
+                return Ok(None);
+            };
+            if let Some(flag) = frame.strip_prefix(KIND_ACCEPTS) {
+                self.peer_accepts.store(flag == "1", Ordering::SeqCst);
+                continue;
+            }
+            return parse_clip(frame).map(Some);
+        }
     }
+}
+
+fn halves(conn: Connection, send: SendStream, recv: RecvStream) -> (ClipTx, ClipRx) {
+    let peer_accepts = Arc::new(AtomicBool::new(false));
+    (
+        ClipTx {
+            conn,
+            send,
+            peer_accepts: peer_accepts.clone(),
+        },
+        ClipRx { recv, peer_accepts },
+    )
 }
 
 fn parse_clip(mut frame: String) -> anyhow::Result<Clip> {
