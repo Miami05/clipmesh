@@ -9,4 +9,5 @@ repository.workspace = true
 [dependencies]
 anyhow = "1"
 iroh = "1"
+core-crypto = { path = "../core-crypto" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "time"] }
