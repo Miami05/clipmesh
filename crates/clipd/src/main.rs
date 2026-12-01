@@ -9,12 +9,12 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use core_clip::Clipboard;
-use core_clip::sync::{DEFAULT_POLL, run_sync};
+use core_clip::sync::{DEFAULT_POLL, SyncOptions, run_sync_with};
 use core_net::{ClipRx, ClipTx, LineReceiver, Node};
 use iroh::EndpointId;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const USAGE: &str = "usage: clipd pair | clipd pair [<connection-code>] <6-digit-code> | clipd sync | clipd devices | clipd forget <name-or-code> | clipd check-clipboard | clipd listen | clipd send <connection-code> | clipd --version";
+const USAGE: &str = "usage: clipd pair | clipd pair [<connection-code>] <6-digit-code> | clipd sync [--with-passwords] | clipd devices | clipd forget <name-or-code> | clipd check-clipboard | clipd listen | clipd send <connection-code> | clipd --version";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -44,7 +44,8 @@ async fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         },
-        ["sync"] => sync().await,
+        ["sync"] => sync(false).await,
+        ["sync", "--with-passwords"] => sync(true).await,
         ["devices"] => devices(),
         ["forget", who] => forget(who),
         _ => {
@@ -161,6 +162,9 @@ struct SystemClipboard {
     cb: arboard::Clipboard,
     /// Which app the current clip was copied in (Apple Passwords adds no marker).
     source: sensitive::SourceTracker,
+    /// Hash of the last password received from a peer, so it can be cleared when
+    /// sync stops even if the 30 s timer did not run out yet.
+    secret: Option<blake3::Hash>,
 }
 
 impl SystemClipboard {
@@ -170,7 +174,65 @@ impl SystemClipboard {
         Ok(Self {
             cb,
             source: sensitive::SourceTracker::default(),
+            secret: None,
         })
+    }
+
+    /// Writes `text`, retrying while another app (e.g. a Windows clipboard
+    /// manager) holds the clipboard for a moment. `secret` marks it so clipboard
+    /// history, cloud clipboard and clipboard managers skip it.
+    fn write(&mut self, text: &str, secret: bool) -> anyhow::Result<()> {
+        let mut last_err = None;
+        for attempt in 0..5u64 {
+            match set_marked(self.cb.set(), secret).text(text.to_owned()) {
+                Ok(()) => {
+                    self.secret = secret.then(|| blake3::hash(text.as_bytes()));
+                    return Ok(());
+                }
+                Err(arboard::Error::ClipboardOccupied) => {
+                    last_err = Some(arboard::Error::ClipboardOccupied);
+                    std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
+                }
+                Err(e) => return Err(anyhow::anyhow!("cannot write the clipboard: {e}")),
+            }
+        }
+        Err(anyhow::anyhow!(
+            "cannot write the clipboard: {}",
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        ))
+    }
+
+    /// Clears a received password that is still on the clipboard (sync stopping).
+    fn wipe_secret(&mut self) {
+        let Some(h) = self.secret.take() else { return };
+        if matches!(self.cb.get_text(), Ok(t) if blake3::hash(t.as_bytes()) == h) {
+            let _ = self.cb.clear();
+            eprintln!("cleared the received password from the clipboard");
+        }
+    }
+}
+
+/// Adds the platform's "do not keep this" markers to a clipboard write.
+fn set_marked(set: arboard::Set<'_>, secret: bool) -> arboard::Set<'_> {
+    if !secret {
+        return set;
+    }
+    #[cfg(windows)]
+    {
+        use arboard::SetExtWindows;
+        set.exclude_from_history()
+            .exclude_from_cloud()
+            .exclude_from_monitoring()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use arboard::SetExtApple;
+        set.exclude_from_history()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use arboard::SetExtLinux;
+        set.exclude_from_history()
     }
 }
 
@@ -197,23 +259,18 @@ impl Clipboard for SystemClipboard {
     }
 
     fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
-        // Another app (e.g. a Windows clipboard manager) may hold the clipboard
-        // for a moment: retry a few times before giving up.
-        let mut last_err = None;
-        for attempt in 0..5u64 {
-            match self.cb.set_text(text.to_owned()) {
-                Ok(()) => return Ok(()),
-                Err(arboard::Error::ClipboardOccupied) => {
-                    last_err = Some(arboard::Error::ClipboardOccupied);
-                    std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
-                }
-                Err(e) => return Err(anyhow::anyhow!("cannot write the clipboard: {e}")),
-            }
-        }
-        Err(anyhow::anyhow!(
-            "cannot write the clipboard: {}",
-            last_err.map(|e| e.to_string()).unwrap_or_default()
-        ))
+        self.write(text, false)
+    }
+
+    fn set_secret(&mut self, text: &str) -> anyhow::Result<()> {
+        self.write(text, true)
+    }
+
+    fn clear(&mut self) -> anyhow::Result<()> {
+        self.secret = None;
+        self.cb
+            .clear()
+            .map_err(|e| anyhow::anyhow!("cannot clear the clipboard: {e}"))
     }
 }
 
@@ -246,7 +303,7 @@ fn forget(who: &str) -> anyhow::Result<()> {
 
 /// Keeps the clipboard in sync with paired devices, one at a time; unknown
 /// devices are refused. Runs until Ctrl+C.
-async fn sync() -> anyhow::Result<()> {
+async fn sync(passwords: bool) -> anyhow::Result<()> {
     let dir = config::dir()?;
     let paired = config::Paired::load(&dir)?;
     if paired.devices.is_empty() {
@@ -261,12 +318,25 @@ async fn sync() -> anyhow::Result<()> {
     // a clip we just received.
     let mut clip = SystemClipboard::open()?;
     let names: Vec<String> = paired.devices.iter().map(|d| printable(&d.name)).collect();
+    if passwords {
+        eprintln!(
+            "passwords: ON - copied passwords are sent too (only to devices that also use  \
+             --with-passwords ) and cleared there after 30 s"
+        );
+    }
     eprintln!("waiting for {} (Ctrl+C to stop)", names.join(", "));
+    let opts = SyncOptions {
+        poll: DEFAULT_POLL,
+        passwords,
+        ..SyncOptions::default()
+    };
     let result = tokio::select! {
-        r = serve(&node, &dir, &mut clip) => r,
+        r = serve(&node, &dir, &mut clip, opts) => r,
         // Ctrl+C: close connections properly so the other side notices at once.
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
+    // Stopping (even by Ctrl+C) must not leave a received password behind.
+    clip.wipe_secret();
     node.close().await;
     result
 }
@@ -278,6 +348,7 @@ async fn serve(
     node: &Node,
     dir: &std::path::Path,
     clip: &mut SystemClipboard,
+    opts: SyncOptions,
 ) -> anyhow::Result<()> {
     let me = node.endpoint_id();
     let mut round = 0usize;
@@ -324,12 +395,14 @@ async fn serve(
         let link = tx.link();
         eprintln!("syncing with {peer} - copy something on either device");
         let result = tokio::select! {
-            r = run_sync(&mut *clip, tx, rx, DEFAULT_POLL) => r,
+            r = run_sync_with(&mut *clip, tx, rx, opts) => r,
             _ = forgotten(dir, peer_id) => {
                 eprintln!("{peer} was removed from the paired devices - stopped syncing with it");
                 Ok(())
             }
         };
+        // The forgotten branch drops the session before it can clean up.
+        clip.wipe_secret();
         match result {
             Ok(()) => eprintln!("stopped syncing with {peer}"),
             Err(_) if link.was_refused() => {
