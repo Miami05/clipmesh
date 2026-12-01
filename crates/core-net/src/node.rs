@@ -7,7 +7,7 @@ use iroh::endpoint::{
     ApplicationClose, Connection, ConnectionError, Incoming, RecvStream, SendStream, VarInt,
     presets,
 };
-use iroh::{Endpoint, EndpointAddr, RelayMode};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use tokio::time::timeout;
 
 use crate::frame;
@@ -27,6 +27,8 @@ pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const CLOSE_OK: u32 = 1;
 /// Close code: receiver hit an error (bad frame and similar).
 const CLOSE_ERROR: u32 = 2;
+/// Close code: the other device is not paired with us.
+pub(crate) const CLOSE_REFUSED: u32 = 3;
 
 /// A local clipmesh peer.
 pub struct Node {
@@ -36,8 +38,20 @@ pub struct Node {
 impl Node {
     /// Starts a peer. `relay = false` keeps it to direct connections (used in tests).
     pub async fn bind(relay: bool) -> anyhow::Result<Node> {
-        let mut builder = Endpoint::builder(presets::N0)
-            .alpns(vec![ALPN.to_vec(), crate::clipchan::CLIP_ALPN.to_vec()]);
+        Self::bind_with(None, relay).await
+    }
+
+    /// Starts a peer with a fixed device key (`None` = a fresh random one), so the
+    /// device keeps the same identity across restarts.
+    pub async fn bind_with(key: Option<SecretKey>, relay: bool) -> anyhow::Result<Node> {
+        let mut builder = Endpoint::builder(presets::N0).alpns(vec![
+            ALPN.to_vec(),
+            crate::clipchan::CLIP_ALPN.to_vec(),
+            crate::pairchan::PAIR_ALPN.to_vec(),
+        ]);
+        if let Some(key) = key {
+            builder = builder.secret_key(key);
+        }
         if !relay {
             builder = builder.relay_mode(RelayMode::Disabled);
         }
@@ -51,6 +65,11 @@ impl Node {
     /// This peer's connection code (its public key).
     pub fn id(&self) -> String {
         self.ep.id().to_string()
+    }
+
+    /// This peer's device key.
+    pub fn endpoint_id(&self) -> EndpointId {
+        self.ep.id()
     }
 
     /// Full address (key plus current direct addresses), for direct connections.

@@ -3,10 +3,12 @@
 pub mod clipchan;
 pub mod frame;
 pub mod node;
+pub mod pairchan;
 
-pub use clipchan::{CLIP_ALPN, ClipRx, ClipTx};
+pub use clipchan::{CLIP_ALPN, ClipLink, ClipRx, ClipTx};
 
 pub use node::{ALPN, LineReceiver, LineSender, Node, Pending};
+pub use pairchan::{PAIR_ALPN, Paired};
 
 /// Name of this crate.
 pub const CRATE_NAME: &str = "core-net";

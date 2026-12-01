@@ -1,4 +1,6 @@
-//! core-crypto — part of clipmesh. Placeholder until its phase starts.
+//! core-crypto — clipmesh cryptography: pairing two devices with a short code.
+
+pub mod pairing;
 
 /// Name of this crate.
 pub const CRATE_NAME: &str = "core-crypto";
