@@ -5,3 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+getrandom = "0.4"
+spake2 = "0.4"

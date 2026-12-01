@@ -2,12 +2,12 @@
 //! carrying framed clipboard text in both directions.
 
 use anyhow::{Context, anyhow, bail};
-use iroh::EndpointAddr;
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
+use iroh::{EndpointAddr, EndpointId};
 use tokio::time::timeout;
 
 use crate::frame;
-use crate::node::{CLOSE_OK, HANDSHAKE_TIMEOUT, IO_TIMEOUT, Node, Pending};
+use crate::node::{CLOSE_OK, CLOSE_REFUSED, HANDSHAKE_TIMEOUT, IO_TIMEOUT, Node, Pending};
 
 /// Application protocol identifier for clipboard sync.
 pub const CLIP_ALPN: &[u8] = b"clipmesh/clip/0";
@@ -20,6 +20,23 @@ const HELLO: &str = "clipmesh-clip-hello/0";
 pub struct ClipTx {
     conn: Connection,
     send: SendStream,
+}
+
+/// A handle to a clip connection, kept to learn how it ended.
+#[derive(Clone)]
+pub struct ClipLink {
+    conn: Connection,
+}
+
+impl ClipLink {
+    /// True if the other device closed the connection because we are not paired.
+    pub fn was_refused(&self) -> bool {
+        matches!(
+            self.conn.close_reason(),
+            Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
+                if c.error_code == VarInt::from_u32(CLOSE_REFUSED)
+        )
+    }
 }
 
 /// Receiving half of a clip channel.
@@ -52,12 +69,26 @@ impl Node {
 }
 
 impl Pending {
-    /// Completes an incoming clipboard-sync connection (bounded).
+    /// Completes an incoming clipboard-sync connection from any device (bounded).
     pub async fn clip_channel(self) -> anyhow::Result<(ClipTx, ClipRx)> {
+        self.clip_channel_from(|_| true).await
+    }
+
+    /// Completes an incoming clipboard-sync connection, but only from a device for
+    /// which `allow` returns true; others are closed before any clip is exchanged.
+    pub async fn clip_channel_from(
+        self,
+        allow: impl Fn(&EndpointId) -> bool,
+    ) -> anyhow::Result<(ClipTx, ClipRx)> {
         timeout(HANDSHAKE_TIMEOUT, async {
             let conn = self.incoming.await.context("incoming connection failed")?;
             if conn.alpn() != CLIP_ALPN {
                 bail!("peer did not ask for clipboard sync");
+            }
+            let peer = conn.remote_id();
+            if !allow(&peer) {
+                conn.close(VarInt::from_u32(CLOSE_REFUSED), b"not paired");
+                bail!("refused a device that is not paired: {peer}");
             }
             let (send, mut recv) = conn.accept_bi().await.context("peer opened no stream")?;
             match frame::read_frame(&mut recv).await? {
@@ -75,6 +106,18 @@ impl ClipTx {
     /// Who is on the other end (their connection code).
     pub fn peer(&self) -> String {
         self.conn.remote_id().to_string()
+    }
+
+    /// The other end's device key.
+    pub fn peer_id(&self) -> EndpointId {
+        self.conn.remote_id()
+    }
+
+    /// A handle that outlives this sender, to ask how the connection ended.
+    pub fn link(&self) -> ClipLink {
+        ClipLink {
+            conn: self.conn.clone(),
+        }
     }
 
     /// Sends one clip (bounded).
