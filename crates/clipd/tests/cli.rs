@@ -94,6 +94,19 @@ fn sync_without_paired_devices_explains_pairing() {
 }
 
 #[test]
+fn sync_with_passwords_flag_is_accepted_and_typos_are_not() {
+    let out = clipd_fresh("nopeers-pw", &["sync", "--with-passwords"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("clipd pair"), "{}", stderr(&out));
+    let out = clipd_fresh("typo-pw", &["sync", "--with-password"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a typo must show usage, not sync without passwords"
+    );
+}
+
+#[test]
 fn devices_and_forget_on_empty_list() {
     let out = clipd_fresh("devices", &["devices"]);
     assert!(out.status.success());

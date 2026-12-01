@@ -102,6 +102,43 @@ Linux (`x-kde-passwordManagerHint`) comes with Phase 8.
 - **Setting:** `clipd sync --with-passwords` until the tray app (2d) has a checkbox; stored per device in the config file.
 - [ ] Tests: sensitive clip not sent when off; sent and flagged when on; receiver clears after the timeout (fake clipboard with a short timeout); marker-writing verified live with `clipd check-clipboard` on the receiver.
 
+**Built 2026-12-01** (branch `phase2e-password-sync`):
+- Wire: every clip frame starts with a kind character (`t` text, `p` password) instead of a JSON envelope (no serde needed); ALPN `clipmesh/clip/1`, hello `clipmesh-clip-hello/1`. `ClipRx::recv` returns `Clip { text, sensitive }`; `ClipTx::send_clip(text, sensitive)`.
+- **Both devices must opt in** (my call, safer than sender-only): the sender sends passwords only with `--with-passwords`, and the receiver applies them only with `--with-passwords`; otherwise it prints "did not take a password ...".
+- Receiver: `Clipboard::set_secret` writes with arboard's `exclude_from_history` (macOS ConcealedType; Windows history + cloud + monitoring formats; Linux KDE password hint). A timer in `run_sync_with` clears it after `SECRET_TTL` (30 s) if the clipboard still holds it (a newer copy is left alone). It is also cleared when the session ends (disconnect, `forget`) and on Ctrl+C (`SystemClipboard::wipe_secret`).
+- [x] Tests: `password_moves_when_both_opt_in_and_is_cleared`, `receiver_without_opt_in_drops_passwords`, the existing `sensitive_clip_is_never_sent` (default off), `clip_kinds_parse`, CLI `sync_with_passwords_flag_is_accepted_and_typos_are_not`.
+- Accepted limits: an old (clip/0) peer just never connects; there's no "please update" message (pre-v0.1, both devices are updated together). The setting is a flag only; storing it per device is for the 2d tray checkbox. A short disconnect clears the received password early (fail safe).
+- Sol review fixes: each side sends a settings frame (`a1`/`a0`) at session start, and `ClipTx::send_clip` refuses a password until the peer said `a1`, so a password never even reaches a device that opted out. A failed read or clear keeps the pending wipe and retries every 1 s; the clear only happens if the change token did not move since the check (residual race: a copy landing between the token check and the clear, microseconds, accepted). The exit wipe hashes the clipboard's readback (Windows cuts at NUL).
+- Fable fixes: `SystemClipboard::clear` forgets the secret only after a successful clear (else the exit wipe was a no-op); a password copied before the peer's `a0/a1` arrives waits for the answer instead of being dropped (`ClipTx::peer_answered`). Accepted (unlikely timing): a user copy landing between `set_secret` and its readback is treated as the secret; arboard failing between writing the text and adding the exclusion formats leaves it unmarked; a stale exit hash can clear a later identical local copy; re-copying the same password on the sender does not re-send it (hash dedupe) unless something else was copied in between.
+- [x] Live 2026-12-01: Mac Passwords → Windows arrived with all 3 Windows exclusion formats and was cleared after 30 s. (Windows → Mac password direction not tested: no password manager on the Windows side.)
+
+- Fable re-check: READY. Fixed: a failed secret write clears the half-written password (else it could be sent back as plain text). Known: only Ctrl+C runs the exit wipe; closing the terminal leaves it (the 2d app's Quit must wipe).
+
+## Slice 2d — Tray app + v0.1 (to plan next)
+
+Owner requirements (2026-12-01): the app **finds devices around it by itself**. Paired devices connect automatically. New ones on the same network appear with a **Pair** button, and the 6-digit code is still confirmed once. Every device shows its status: **connected / not nearby / nearby (not paired)**. Optionally notify "Mac connected/lost".
+
+From Fable's review:
+1. Move sync, config and pairing out of the `clipd` binary into a library crate (or run `clipd` as a sidecar).
+2. Check that Tauri 2 builds on the non-admin laptop, or build in CI only.
+3. Tray menu: status, pause, "also sync passwords", pair, devices/forget, quit, start at login.
+4. Pause stops both directions and re-seeds on resume.
+5. Store the password setting per device. Changing it re-announces or restarts the session; switching it off wipes a received password.
+6. Quit runs the wipe.
+7. Single-instance guard.
+8. Local network discovery that is always on, not only while pairing.
+
+Risks: the tray event loop versus tokio, a macOS menu-bar-only app, unsigned builds (Gatekeeper and SmartScreen).
+
+v0.1 needs:
+- a tag-triggered release workflow with checksums;
+- a per-user Windows installer;
+- a decision on signing (or documented install steps);
+- a README rewrite;
+- a version bump and release notes with the known limits, including one peer at a time;
+- SECURITY.md covering passwords;
+- the open manual checks for 2a and 2b.
+
 Order: 2c pairing → 2e password option → 2d tray app + v0.1.
 
 ## Slice 2b.1 — Apple Passwords copies (found in the Mac live test, 2026-12-01)

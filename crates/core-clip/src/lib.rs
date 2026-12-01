@@ -23,9 +23,24 @@ pub trait Clipboard {
     fn change_token(&mut self) -> Option<u64> {
         None
     }
+    /// Writes a password received from a peer, marked so that clipboard history,
+    /// cloud clipboard and clipboard managers leave it alone.
+    fn set_secret(&mut self, text: &str) -> anyhow::Result<()> {
+        self.set_text(text)
+    }
+    /// Empties the clipboard.
+    fn clear(&mut self) -> anyhow::Result<()> {
+        self.set_text("")
+    }
 }
 
 impl<T: Clipboard + ?Sized> Clipboard for &mut T {
+    fn set_secret(&mut self, text: &str) -> anyhow::Result<()> {
+        (**self).set_secret(text)
+    }
+    fn clear(&mut self) -> anyhow::Result<()> {
+        (**self).clear()
+    }
     fn change_token(&mut self) -> Option<u64> {
         (**self).change_token()
     }
@@ -58,6 +73,21 @@ impl MemClipboard {
 impl Clipboard for MemClipboard {
     fn is_sensitive(&mut self) -> bool {
         self.sensitive.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn set_secret(&mut self, text: &str) -> anyhow::Result<()> {
+        self.set_text(text)?;
+        self.set_sensitive(true);
+        Ok(())
+    }
+
+    fn clear(&mut self) -> anyhow::Result<()> {
+        *self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("clipboard lock poisoned"))? = None;
+        self.set_sensitive(false);
+        Ok(())
     }
 
     fn get_text(&mut self) -> anyhow::Result<Option<String>> {
