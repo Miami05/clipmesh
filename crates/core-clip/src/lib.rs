@@ -14,14 +14,29 @@ pub trait Clipboard {
     fn get_text(&mut self) -> anyhow::Result<Option<String>>;
     /// Replaces the clipboard with `text`.
     fn set_text(&mut self, text: &str) -> anyhow::Result<()>;
+    /// True if the current clip is marked sensitive (password managers mark their
+    /// copies). Sensitive clips are never sent.
+    fn is_sensitive(&mut self) -> bool {
+        false
+    }
+    /// A number that changes whenever the clipboard changes; `None` if unknown.
+    fn change_token(&mut self) -> Option<u64> {
+        None
+    }
 }
 
 impl<T: Clipboard + ?Sized> Clipboard for &mut T {
+    fn change_token(&mut self) -> Option<u64> {
+        (**self).change_token()
+    }
     fn get_text(&mut self) -> anyhow::Result<Option<String>> {
         (**self).get_text()
     }
     fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
         (**self).set_text(text)
+    }
+    fn is_sensitive(&mut self) -> bool {
+        (**self).is_sensitive()
     }
 }
 
@@ -29,9 +44,22 @@ impl<T: Clipboard + ?Sized> Clipboard for &mut T {
 #[derive(Clone, Default)]
 pub struct MemClipboard {
     inner: Arc<Mutex<Option<String>>>,
+    sensitive: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl MemClipboard {
+    /// Marks the current contents as sensitive (like a password manager would).
+    pub fn set_sensitive(&self, on: bool) {
+        self.sensitive
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Clipboard for MemClipboard {
+    fn is_sensitive(&mut self) -> bool {
+        self.sensitive.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn get_text(&mut self) -> anyhow::Result<Option<String>> {
         Ok(self
             .inner
@@ -69,6 +97,11 @@ impl LoopGuard {
         }
         self.last = Some(h);
         true
+    }
+
+    /// True if `text` would count as a new local copy (does not record it).
+    pub fn is_new(&self, text: &str) -> bool {
+        !text.is_empty() && self.last != Some(blake3::hash(text.as_bytes()))
     }
 
     /// Call right after writing a clip received from a peer to the local clipboard,
