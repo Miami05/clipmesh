@@ -187,7 +187,12 @@ async fn sync_connect(id: EndpointId) -> anyhow::Result<()> {
     let node = Node::bind(true).await?;
     let (tx, rx) = node.connect_clip(id).await?;
     eprintln!("syncing - copy something on either computer (Ctrl+C here to stop)");
-    let result = run_sync(clip, tx, rx, DEFAULT_POLL).await;
+    let result = tokio::select! {
+        r = run_sync(clip, tx, rx, DEFAULT_POLL) => r,
+        // Ctrl+C: close the connection properly so the other side can accept a
+        // new connection right away instead of waiting for a timeout.
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    };
     node.close().await;
     result
 }
