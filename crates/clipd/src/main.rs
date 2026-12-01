@@ -129,7 +129,8 @@ async fn check_clipboard() -> anyhow::Result<()> {
             if tokio::time::Instant::now() > deadline {
                 anyhow::bail!("nothing was copied within 60 s");
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // Same pace as sync, so the verdict matches what sync would do.
+            tokio::time::sleep(DEFAULT_POLL).await;
         }
     }
     let sensitive = if start.is_some() {

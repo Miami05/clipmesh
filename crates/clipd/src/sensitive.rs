@@ -27,8 +27,9 @@ const PASSWORD_APPS: [&str; 5] = [
     "org.keepassxc.keepassxc",
 ];
 
-/// The app in front right now (macOS bundle id); `None` if unknown or not macOS.
-pub fn frontmost_app() -> Option<String> {
+/// The app in front right now (macOS bundle id). `Ok(None)` where this is not
+/// checked (Windows, Linux); `Err(())` if the macOS lookup failed.
+pub fn frontmost_app() -> Result<Option<String>, ()> {
     imp::frontmost_app()
 }
 
@@ -37,13 +38,19 @@ pub fn is_password_app(app: &str) -> bool {
     PASSWORD_APPS.iter().any(|p| p.eq_ignore_ascii_case(app))
 }
 
-/// Reads the bundle id from `lsappinfo info -only bundleid` output,
-/// e.g. `"CFBundleIdentifier"="com.apple.Passwords"`.
+/// Reads the bundle id from `lsappinfo info -only bundleid` output, e.g.
+/// `"CFBundleIdentifier"="com.apple.Passwords"`. Newer macOS versions may print a
+/// multi-line record, so the line whose key mentions the bundle id is used.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_bundle_id(out: &str) -> Option<String> {
-    let (_, value) = out.trim().split_once('=')?;
-    let id = value.trim().trim_matches('"');
-    (!id.is_empty() && !id.contains("NULL")).then(|| id.to_owned())
+    out.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        if !key.to_ascii_lowercase().contains("bundle") {
+            return None;
+        }
+        let id = value.trim().trim_matches('"').trim();
+        (!id.is_empty() && !id.contains("NULL")).then(|| id.to_owned())
+    })
 }
 
 /// Remembers which app was in front when the clipboard last changed.
@@ -51,18 +58,26 @@ fn parse_bundle_id(out: &str) -> Option<String> {
 pub struct SourceTracker {
     token: Option<u64>,
     app: Option<String>,
+    /// The lookup failed for the current clip: treat it as sensitive (fail closed).
+    unknown: bool,
 }
 
 impl SourceTracker {
     /// Call with the current change token. `front` is asked only when the token
     /// changed, so a copy is attributed to the app in front at that moment.
     /// Returns true if the current clip came from a password manager.
-    pub fn update(&mut self, token: Option<u64>, front: impl FnOnce() -> Option<String>) -> bool {
+    pub fn update(
+        &mut self,
+        token: Option<u64>,
+        front: impl FnOnce() -> Result<Option<String>, ()>,
+    ) -> bool {
         if token.is_some() && token != self.token {
             self.token = token;
-            self.app = front();
+            let found = front();
+            self.unknown = found.is_err();
+            self.app = found.ok().flatten();
         }
-        self.app.as_deref().is_some_and(is_password_app)
+        self.unknown || self.app.as_deref().is_some_and(is_password_app)
     }
 
     /// The app the current clip was copied in, if known.
@@ -108,23 +123,45 @@ mod imp {
 
     /// Asks LaunchServices directly: NSWorkspace's frontmostApplication goes stale
     /// in a command-line process that runs no main run loop.
-    pub fn frontmost_app() -> Option<String> {
-        let asn = lsappinfo(&["front"])?;
+    pub fn frontmost_app() -> Result<Option<String>, ()> {
+        let asn = lsappinfo(&["front"]).ok_or(())?;
         let asn = asn.trim();
         if asn.is_empty() {
-            return None;
+            return Err(());
         }
-        super::parse_bundle_id(&lsappinfo(&["info", "-only", "bundleid", asn])?)
+        let info = lsappinfo(&["info", "-only", "bundleid", asn]).ok_or(())?;
+        // A front app without a bundle id (e.g. a bare command-line tool) is fine.
+        Ok(super::parse_bundle_id(&info))
     }
 
+    /// Runs lsappinfo with a 1 s limit, so a hung lookup cannot stall the sync loop.
     fn lsappinfo(args: &[&str]) -> Option<String> {
-        let out = std::process::Command::new("/usr/bin/lsappinfo")
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        let mut child = Command::new("/usr/bin/lsappinfo")
             .args(args)
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
             .ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        };
+        let mut out = String::new();
+        child.stdout.take()?.read_to_string(&mut out).ok()?;
+        status.success().then_some(out)
     }
 }
 
@@ -181,8 +218,8 @@ mod imp {
     }
 
     /// Windows password managers mark their copies; no app check needed yet.
-    pub fn frontmost_app() -> Option<String> {
-        None
+    pub fn frontmost_app() -> Result<Option<String>, ()> {
+        Ok(None)
     }
 
     /// Reads a DWORD clipboard format. `None` if it could not be read for any reason.
@@ -226,8 +263,8 @@ mod imp {
         None
     }
 
-    pub fn frontmost_app() -> Option<String> {
-        None
+    pub fn frontmost_app() -> Result<Option<String>, ()> {
+        Ok(None)
     }
 }
 
@@ -243,17 +280,26 @@ mod tests {
         );
         assert_eq!(parse_bundle_id(""), None);
         assert_eq!(parse_bundle_id("\"CFBundleIdentifier\"=[ NULL ]"), None);
+        // Multi-line record: the bundle id line is found, other keys ignored.
+        assert_eq!(
+            parse_bundle_id("\"ASN\"=\"0x0-0x1\"\n  \"bundleID\" = \"com.apple.Passwords\"\n")
+                .as_deref(),
+            Some("com.apple.Passwords")
+        );
     }
 
     #[test]
     fn copy_in_password_app_is_sensitive() {
         let mut t = SourceTracker::default();
-        assert!(!t.update(Some(1), || Some("com.apple.Terminal".into())));
-        assert!(t.update(Some(2), || Some("com.apple.Passwords".into())));
+        assert!(!t.update(Some(1), || Ok(Some("com.apple.Terminal".into()))));
+        assert!(t.update(Some(2), || Ok(Some("com.apple.Passwords".into()))));
         // Same clip, now another app is in front: still from the Passwords app.
         assert!(t.update(Some(2), || panic!("must not ask again")));
-        assert!(!t.update(Some(3), || Some("com.apple.Safari".into())));
-        assert!(!t.update(Some(4), || None));
+        assert!(!t.update(Some(3), || Ok(Some("com.apple.Safari".into()))));
+        assert!(!t.update(Some(4), || Ok(None)));
+        // Lookup failed: fail closed until the next copy.
+        assert!(t.update(Some(5), || Err(())));
+        assert!(!t.update(Some(6), || Ok(None)));
     }
 
     #[test]
