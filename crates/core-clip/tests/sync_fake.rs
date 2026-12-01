@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use core_clip::sync::run_sync;
+use core_clip::sync::{SyncOptions, run_sync, run_sync_with};
 use core_clip::{Clipboard, MemClipboard};
 use core_net::Node;
 
@@ -174,6 +174,116 @@ async fn marker_added_after_text_still_blocks() -> anyhow::Result<()> {
 
     a_task.abort();
     b_task.abort();
+    node_a.close().await;
+    Ok(())
+}
+
+/// Starts A (dialling) and B (accepting) with the given password settings.
+async fn pair_up(
+    clip_a: MemClipboard,
+    clip_b: MemClipboard,
+    a_passwords: bool,
+    b_passwords: bool,
+    secret_ttl: Duration,
+) -> anyhow::Result<(Vec<tokio::task::JoinHandle<anyhow::Result<()>>>, Node)> {
+    let opts = |passwords| SyncOptions {
+        poll: Duration::from_millis(50),
+        passwords,
+        secret_ttl,
+    };
+    let node_b = Node::bind(false).await?;
+    let node_a = Node::bind(false).await?;
+    let addr = node_b.addr();
+    let b_opts = opts(b_passwords);
+    let b_task = tokio::spawn(async move {
+        let pending = node_b.accept().await.expect("endpoint is open");
+        let (tx, rx) = pending.clip_channel().await?;
+        run_sync_with(clip_b, tx, rx, b_opts).await
+    });
+    let (tx, rx) = node_a.connect_clip(addr).await?;
+    let a_task = tokio::spawn(run_sync_with(clip_a, tx, rx, opts(a_passwords)));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    Ok((vec![a_task, b_task], node_a))
+}
+
+#[tokio::test]
+async fn password_moves_when_both_opt_in_and_is_cleared() -> anyhow::Result<()> {
+    let clip_a = MemClipboard::default();
+    let clip_b = MemClipboard::default();
+    let (tasks, node_a) = pair_up(
+        clip_a.clone(),
+        clip_b.clone(),
+        true,
+        true,
+        Duration::from_millis(800),
+    )
+    .await?;
+
+    clip_a.set_sensitive(true);
+    clip_a.clone().set_text("hunter2")?;
+    assert!(
+        wait_for(&mut clip_b.clone(), "hunter2").await,
+        "a password must reach B when both opted in"
+    );
+    assert!(
+        clip_b.clone().is_sensitive(),
+        "B must write it marked as a password"
+    );
+    // Cleared on B after the time limit; A keeps its own copy.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        clip_b.clone().get_text()?,
+        None,
+        "B must clear it after the TTL"
+    );
+    assert_eq!(clip_a.clone().get_text()?.as_deref(), Some("hunter2"));
+
+    // A newer copy on B is never cleared by the timer.
+    clip_a.clone().set_text("pw2")?;
+    assert!(wait_for(&mut clip_b.clone(), "pw2").await);
+    clip_b.clone().set_text("mine")?;
+    clip_b.set_sensitive(false);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(clip_b.clone().get_text()?.as_deref(), Some("mine"));
+
+    for t in tasks {
+        t.abort();
+    }
+    node_a.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn receiver_without_opt_in_never_gets_passwords() -> anyhow::Result<()> {
+    // B said "no passwords", so A refuses to send it (the receiver's own check
+    // is a second line of defence that this test does not reach).
+    let clip_a = MemClipboard::default();
+    let clip_b = MemClipboard::default();
+    let (tasks, node_a) = pair_up(
+        clip_a.clone(),
+        clip_b.clone(),
+        true,
+        false,
+        Duration::from_secs(30),
+    )
+    .await?;
+
+    clip_a.set_sensitive(true);
+    clip_a.clone().set_text("hunter2")?;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        clip_b.clone().get_text()?,
+        None,
+        "B did not opt in: the password must not be applied"
+    );
+    // Normal copies still flow.
+    clip_a.set_sensitive(false);
+    clip_a.clone().set_text("x")?;
+    assert!(wait_for(&mut clip_b.clone(), "x").await);
+
+    for t in tasks {
+        t.abort();
+    }
     node_a.close().await;
     Ok(())
 }

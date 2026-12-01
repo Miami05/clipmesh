@@ -2,26 +2,72 @@
 
 use std::time::Duration;
 
-use core_net::frame::MAX_FRAME;
-use core_net::{ClipRx, ClipTx};
+use core_net::{ClipRx, ClipTx, MAX_CLIP};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use crate::{Clipboard, LoopGuard};
 
 /// How often the local clipboard is checked.
 pub const DEFAULT_POLL: Duration = Duration::from_millis(300);
 
+/// How long a password received from a peer stays on the clipboard.
+pub const SECRET_TTL: Duration = Duration::from_secs(30);
+
+/// How [`run_sync_with`] behaves.
+#[derive(Clone, Copy, Debug)]
+pub struct SyncOptions {
+    /// How often the local clipboard is checked.
+    pub poll: Duration,
+    /// Send copied passwords, and accept passwords from the peer. Off by default:
+    /// a password only moves when BOTH devices turned this on.
+    pub passwords: bool,
+    /// How long a received password stays on the clipboard before it is cleared.
+    pub secret_ttl: Duration,
+}
+
+impl Default for SyncOptions {
+    fn default() -> Self {
+        Self {
+            poll: DEFAULT_POLL,
+            passwords: false,
+            secret_ttl: SECRET_TTL,
+        }
+    }
+}
+
+/// [`run_sync_with`] with passwords off.
+pub async fn run_sync<C: Clipboard>(
+    clip: C,
+    tx: ClipTx,
+    rx: ClipRx,
+    poll: Duration,
+) -> anyhow::Result<()> {
+    let opts = SyncOptions {
+        poll,
+        ..SyncOptions::default()
+    };
+    run_sync_with(clip, tx, rx, opts).await
+}
+
+/// A received password still on the clipboard, and when to clear it.
+struct Secret {
+    until: Instant,
+    hash: blake3::Hash,
+}
+
 /// Runs until the peer closes the channel (`Ok`) or the connection breaks (`Err`).
 ///
 /// Whatever is on the clipboard when sync starts is NOT sent — only new copies are.
-pub async fn run_sync<C: Clipboard>(
+/// A received password still on the clipboard when this returns is cleared.
+pub async fn run_sync_with<C: Clipboard>(
     mut clip: C,
     mut tx: ClipTx,
     mut rx: ClipRx,
-    poll: Duration,
+    opts: SyncOptions,
 ) -> anyhow::Result<()> {
     // ClipRx::recv is not cancel-safe, so it gets its own task feeding a channel.
-    let (incoming_tx, mut incoming) = mpsc::channel::<anyhow::Result<Option<String>>>(16);
+    let (incoming_tx, mut incoming) = mpsc::channel(16);
     let reader = tokio::spawn(async move {
         loop {
             let msg = rx.recv().await;
@@ -37,45 +83,157 @@ pub async fn run_sync<C: Clipboard>(
         guard.local_change(&current); // mark as seen, do not send
     }
     let mut pending: Option<String> = None;
-    let mut tick = tokio::time::interval(poll);
+    let mut secret: Option<Secret> = None;
+    let mut tick = tokio::time::interval(opts.poll);
     // After sleep/wake, do not fire a burst of missed ticks.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Tell the peer whether it may send us passwords.
+    if let Err(e) = tx.announce(opts.passwords).await {
+        reader.abort();
+        tx.close();
+        return Err(e);
+    }
+    let mut out = Outbox {
+        tx: &mut tx,
+        passwords: opts.passwords,
+    };
 
     let result = loop {
+        let wipe_at = secret.as_ref().map(|s| s.until);
         tokio::select! {
             msg = incoming.recv() => match msg {
-                Some(Ok(Some(text))) => {
+                Some(Ok(Some(peer))) => {
+                    if peer.sensitive && !opts.passwords {
+                        eprintln!(
+                            "did not take a password from the other device - start sync with  \
+                             --with-passwords  on both devices to allow it"
+                        );
+                        continue;
+                    }
                     // A local copy made since the last poll must go out first,
                     // or the incoming clip would overwrite it unseen.
                     if let Err(e) =
-                        send_local_change(&mut clip, &mut guard, &mut pending, &mut tx, true).await
+                        send_local_change(&mut clip, &mut guard, &mut pending, &mut out, true).await
                     {
                         break Err(e);
                     }
-                    if let Err(e) = clip.set_text(&text) {
+                    let written = if peer.sensitive {
+                        clip.set_secret(&peer.text)
+                    } else {
+                        clip.set_text(&peer.text)
+                    };
+                    if let Err(e) = written {
                         eprintln!("could not write clipboard: {e:#}");
+                        // A half-written password (text on the clipboard, markers
+                        // missing) must not stay there or be sent back as text.
+                        // Record whatever of it landed (Windows may have cut it at
+                        // a NUL) as seen, so it is never sent on, and clear it at
+                        // once through the retrying wipe.
+                        if peer.sensitive {
+                            let landed = match clip.get_text() {
+                                Ok(Some(t)) if !t.is_empty() && peer.text.starts_with(&t) => t,
+                                _ => peer.text.clone(),
+                            };
+                            guard.applied_remote(&landed);
+                            secret = Some(Secret {
+                                until: Instant::now(),
+                                hash: blake3::hash(landed.as_bytes()),
+                            });
+                        }
                         continue;
                     }
                     // Remember what the clipboard really holds now: the OS may have
                     // normalised it (line endings, NUL), and that must not echo back.
                     let readback = clip.get_text().ok().flatten();
-                    guard.applied_remote(readback.as_deref().unwrap_or(&text));
+                    let now = readback.as_deref().unwrap_or(&peer.text);
+                    guard.applied_remote(now);
+                    secret = peer.sensitive.then(|| Secret {
+                        until: Instant::now() + opts.secret_ttl,
+                        hash: blake3::hash(now.as_bytes()),
+                    });
                 }
                 Some(Ok(None)) | None => break Ok(()),
                 Some(Err(e)) => break Err(e),
             },
+            _ = wait_until(wipe_at) => {
+                secret = wipe(&mut clip, &mut guard, secret.take());
+            }
             _ = tick.tick() => {
                 if let Err(e) =
-                    send_local_change(&mut clip, &mut guard, &mut pending, &mut tx, false).await
+                    send_local_change(&mut clip, &mut guard, &mut pending, &mut out, false).await
                 {
                     break Err(e);
                 }
             }
         }
     };
+    // Sync is over: a received password must not outlive it on the clipboard.
+    // The clipboard may be busy for a moment: try a few times.
+    for _ in 0..5 {
+        secret = wipe(&mut clip, &mut guard, secret.take());
+        if secret.is_none() {
+            break;
+        }
+        tokio::time::sleep(WIPE_RETRY / 5).await;
+    }
     reader.abort();
     tx.close();
     result
+}
+
+/// Sleeps until `at`; forever if there is nothing to wait for.
+async fn wait_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Pause before trying again to clear a password when the clipboard was busy.
+const WIPE_RETRY: Duration = Duration::from_secs(1);
+
+/// Clears the clipboard if it still holds the received password `secret` (a newer
+/// copy made by the user is left alone). Returns the secret again, due a moment
+/// later, if the clipboard could not be read or cleared right now.
+fn wipe<C: Clipboard>(
+    clip: &mut C,
+    guard: &mut LoopGuard,
+    secret: Option<Secret>,
+) -> Option<Secret> {
+    let secret = secret?;
+    let retry = |s: Secret| {
+        Some(Secret {
+            until: Instant::now() + WIPE_RETRY,
+            hash: s.hash,
+        })
+    };
+    let token = clip.change_token();
+    match clip.get_text() {
+        Ok(Some(t)) if blake3::hash(t.as_bytes()) == secret.hash => {}
+        Ok(_) => return None, // replaced or emptied: nothing to clear
+        Err(_) => return retry(secret),
+    }
+    // Something copied between the check and now must not be erased.
+    if clip.change_token() != token {
+        return retry(secret);
+    }
+    match clip.clear() {
+        Ok(()) => {
+            guard.reset();
+            eprintln!("cleared the received password from the clipboard");
+            None
+        }
+        Err(e) => {
+            eprintln!("could not clear the received password yet: {e:#}");
+            retry(secret)
+        }
+    }
+}
+
+/// Where local copies go, and whether passwords may go too.
+struct Outbox<'a> {
+    tx: &'a mut ClipTx,
+    passwords: bool,
 }
 
 /// What one look at the local clipboard found.
@@ -116,13 +274,49 @@ fn observe<C: Clipboard>(clip: &mut C, guard: &mut LoopGuard) -> Seen {
 }
 
 /// Sends `text` and records it as seen (unless it is too large).
-async fn send_now(text: &str, guard: &mut LoopGuard, tx: &mut ClipTx) -> anyhow::Result<()> {
+async fn send_now(
+    text: &str,
+    sensitive: bool,
+    guard: &mut LoopGuard,
+    out: &mut Outbox<'_>,
+) -> anyhow::Result<()> {
     guard.local_change(text);
-    if text.len() > MAX_FRAME {
+    if text.len() > MAX_CLIP {
         eprintln!("skipped a clip larger than 1 MiB");
         return Ok(());
     }
-    tx.send(text).await
+    out.tx.send_clip(text, sensitive).await
+}
+
+/// A new copy marked sensitive: sent as a password only if passwords are on and
+/// the peer accepts them; otherwise recorded as seen, so it is never sent later.
+/// While the peer has not answered yet (first moments of a session) it is left
+/// unrecorded, so it goes out on a later tick once the answer is there.
+async fn sensitive_copy(
+    text: &str,
+    guard: &mut LoopGuard,
+    out: &mut Outbox<'_>,
+) -> anyhow::Result<()> {
+    if !guard.is_new(text) {
+        return Ok(());
+    }
+    if out.passwords && out.tx.peer_accepts_passwords() {
+        eprintln!("sending a password (cleared on the other device after 30 s)");
+        send_now(text, true, guard, out).await
+    } else if out.passwords && !out.tx.peer_answered() {
+        Ok(()) // look again on the next tick
+    } else if out.passwords {
+        guard.local_change(text);
+        eprintln!(
+            "did not send a password - the other device does not accept passwords \
+             (start its sync with  --with-passwords )"
+        );
+        Ok(())
+    } else {
+        guard.local_change(text);
+        eprintln!("skipped sensitive clip");
+        Ok(())
+    }
 }
 
 /// Reads the local clipboard and sends a new copy once it is confirmed clean.
@@ -135,18 +329,14 @@ async fn send_local_change<C: Clipboard>(
     clip: &mut C,
     guard: &mut LoopGuard,
     pending: &mut Option<String>,
-    tx: &mut ClipTx,
+    out: &mut Outbox<'_>,
     flush: bool,
 ) -> anyhow::Result<()> {
     match observe(clip, guard) {
         Seen::Nothing => Ok(()),
         Seen::Sensitive(text) => {
             *pending = None;
-            if guard.local_change(&text) {
-                // Never leaves this device; recorded as seen so it is not sent later.
-                eprintln!("skipped sensitive clip");
-            }
-            Ok(())
+            sensitive_copy(&text, guard, out).await
         }
         Seen::Clean(text) if !guard.is_new(&text) => {
             *pending = None;
@@ -154,18 +344,14 @@ async fn send_local_change<C: Clipboard>(
         }
         Seen::Clean(text) if pending.as_deref() == Some(text.as_str()) => {
             *pending = None;
-            send_now(&text, guard, tx).await
+            send_now(&text, false, guard, out).await
         }
         Seen::Clean(text) if flush => {
             tokio::time::sleep(Duration::from_millis(30)).await;
             *pending = None;
             match observe(clip, guard) {
-                Seen::Clean(again) if again == text => send_now(&text, guard, tx).await,
-                Seen::Sensitive(again) => {
-                    guard.local_change(&again);
-                    eprintln!("skipped sensitive clip");
-                    Ok(())
-                }
+                Seen::Clean(again) if again == text => send_now(&text, false, guard, out).await,
+                Seen::Sensitive(again) => sensitive_copy(&again, guard, out).await,
                 _ => Ok(()),
             }
         }

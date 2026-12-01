@@ -5,7 +5,7 @@ pub mod frame;
 pub mod node;
 pub mod pairchan;
 
-pub use clipchan::{CLIP_ALPN, ClipLink, ClipRx, ClipTx};
+pub use clipchan::{CLIP_ALPN, Clip, ClipLink, ClipRx, ClipTx, MAX_CLIP};
 
 pub use node::{ALPN, LineReceiver, LineSender, Node, Pending};
 pub use pairchan::{PAIR_ALPN, Paired};
