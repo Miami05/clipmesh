@@ -103,3 +103,7 @@ Linux (`x-kde-passwordManagerHint`) comes with Phase 8.
 - [ ] Tests: sensitive clip not sent when off; sent and flagged when on; receiver clears after the timeout (fake clipboard with a short timeout); marker-writing verified live with `clipd check-clipboard` on the receiver.
 
 Order: 2c pairing → 2e password option → 2d tray app + v0.1.
+
+## Slice 2b.1 — Apple Passwords copies (found in the Mac live test, 2026-12-01)
+
+Apple's Passwords app puts only `public.utf8-plain-text` + `NSStringPboardType` on the pasteboard — no concealed marker — so its copies were "normal". Fix: when the change token changes, ask LaunchServices (`/usr/bin/lsappinfo front` → `info -only bundleid`; NSWorkspace.frontmostApplication goes stale without a main run loop) which app is in front; copies made in Passwords, Keychain Access, 1Password, Bitwarden or KeePassXC count as sensitive. `clipd check-clipboard` now waits for the next copy and prints the app it was copied in. Limit: a copy followed by an app switch within one poll (300 ms) is attributed to the new app — the tray "pause sync" (2d) covers the rest.
