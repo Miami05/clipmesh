@@ -1,5 +1,7 @@
 # clipmesh
 
+[![CI](https://github.com/Miami05/clipmesh/actions/workflows/ci.yml/badge.svg)](https://github.com/Miami05/clipmesh/actions/workflows/ci.yml)
+
 Open-source, end-to-end encrypted continuity for **Windows, macOS, iPhone and Android** (Linux later):
 copy on one device and paste on another, drop files between them, and later mirror screens and use a
 tablet as an extra display. No accounts, no cloud by default, and no server can read your clipboard.
