@@ -16,6 +16,15 @@ pub trait Clipboard {
     fn set_text(&mut self, text: &str) -> anyhow::Result<()>;
 }
 
+impl<T: Clipboard + ?Sized> Clipboard for &mut T {
+    fn get_text(&mut self) -> anyhow::Result<Option<String>> {
+        (**self).get_text()
+    }
+    fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
+        (**self).set_text(text)
+    }
+}
+
 /// In-memory clipboard for tests. Clones share the same contents.
 #[derive(Clone, Default)]
 pub struct MemClipboard {
@@ -62,9 +71,16 @@ impl LoopGuard {
         true
     }
 
-    /// Call right after writing a clip received from a peer to the local clipboard.
+    /// Call right after writing a clip received from a peer to the local clipboard,
+    /// with what the clipboard now actually holds (it may differ from what was sent).
     pub fn applied_remote(&mut self, text: &str) {
         self.last = Some(blake3::hash(text.as_bytes()));
+    }
+
+    /// Call when the clipboard is seen empty or holding non-text, so that copying the
+    /// same text again later counts as a new copy.
+    pub fn reset(&mut self) {
+        self.last = None;
     }
 }
 
@@ -97,6 +113,14 @@ mod tests {
         g.applied_remote("from peer");
         assert!(!g.local_change("from peer"));
         assert!(g.local_change("typed locally"));
+    }
+
+    #[test]
+    fn same_text_after_clear_is_sent_again() {
+        let mut g = LoopGuard::default();
+        assert!(g.local_change("a"));
+        g.reset();
+        assert!(g.local_change("a"));
     }
 
     #[test]
