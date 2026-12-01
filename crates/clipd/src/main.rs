@@ -293,25 +293,34 @@ async fn serve(
             .map(|d| d.id)
             .filter(|id| me.as_bytes() < id.as_bytes())
             .collect();
-        // Pinned outside the accept loop: incoming attempts (even refused ones)
-        // must not restart the dialling.
-        let mut dialing = std::pin::pin!(dial_any(node, &dial, round));
         round = round.wrapping_add(1);
-        let (tx, rx) = loop {
-            tokio::select! {
-                pending = node.accept() => {
-                    let Some(pending) = pending else { return Ok(()) };
-                    let fresh = config::Paired::load(dir)?;
-                    match pending.clip_channel_from(|id| fresh.contains(id)).await {
-                        Ok(ch) => break ch,
-                        Err(e) => eprintln!("{e:#}"),
+        let (tx, rx) = {
+            // Pinned outside the accept loop, so incoming attempts (even refused
+            // ones) do not restart the dialling; dropped before the session starts.
+            let mut dialing = std::pin::pin!(dial_any(node, &dial, round));
+            loop {
+                tokio::select! {
+                    pending = node.accept() => {
+                        let Some(pending) = pending else { return Ok(()) };
+                        let fresh = config::Paired::load(dir)?;
+                        match pending.clip_channel_from(|id| fresh.contains(id)).await {
+                            Ok(ch) => break ch,
+                            Err(e) => eprintln!("{}", printable(&format!("{e:#}"))),
+                        }
                     }
+                    ch = &mut dialing => break ch,
                 }
-                ch = &mut dialing => break ch,
             }
         };
         let peer_id = tx.peer_id();
-        let peer = printable(&config::Paired::load(dir)?.name(&peer_id));
+        // Check again right before syncing: the device may have been forgotten
+        // while we were dialling it.
+        let now = config::Paired::load(dir)?;
+        if !now.contains(&peer_id) {
+            tx.close();
+            continue;
+        }
+        let peer = printable(&now.name(&peer_id));
         let link = tx.link();
         eprintln!("syncing with {peer} - copy something on either device");
         let result = tokio::select! {
@@ -326,7 +335,7 @@ async fn serve(
             Err(_) if link.was_refused() => {
                 eprintln!("{peer} does not know this device any more - pair again with  clipd pair")
             }
-            Err(e) => eprintln!("lost {peer}: {e:#}"),
+            Err(e) => eprintln!("lost {peer}: {}", printable(&format!("{e:#}"))),
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
