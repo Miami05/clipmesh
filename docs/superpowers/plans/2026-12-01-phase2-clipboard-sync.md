@@ -112,6 +112,33 @@ Linux (`x-kde-passwordManagerHint`) comes with Phase 8.
 - Fable fixes: `SystemClipboard::clear` forgets the secret only after a successful clear (else the exit wipe was a no-op); a password copied before the peer's `a0/a1` arrives waits for the answer instead of being dropped (`ClipTx::peer_answered`). Accepted (unlikely timing): a user copy landing between `set_secret` and its readback is treated as the secret; arboard failing between writing the text and adding the exclusion formats leaves it unmarked; a stale exit hash can clear a later identical local copy; re-copying the same password on the sender does not re-send it (hash dedupe) unless something else was copied in between.
 - [ ] Live: Mac Passwords → Windows (Win+V history must NOT show it; gone after 30 s), and Windows → Mac.
 
+- Fable re-check: READY. Fixed: a failed secret write clears the half-written password (else it could be sent back as plain text). Known: only Ctrl+C runs the exit wipe; closing the terminal leaves it (the 2d app's Quit must wipe).
+
+## Slice 2d — Tray app + v0.1 (to plan next)
+
+Owner requirements (2026-12-01): the app **finds devices around it by itself**. Paired devices connect automatically. New ones on the same network appear with a **Pair** button, and the 6-digit code is still confirmed once. Every device shows its status: **connected / not nearby / nearby (not paired)**. Optionally notify "Mac connected/lost".
+
+From Fable's review:
+1. Move sync, config and pairing out of the `clipd` binary into a library crate (or run `clipd` as a sidecar).
+2. Check that Tauri 2 builds on the non-admin laptop, or build in CI only.
+3. Tray menu: status, pause, "also sync passwords", pair, devices/forget, quit, start at login.
+4. Pause stops both directions and re-seeds on resume.
+5. Store the password setting per device. Changing it re-announces or restarts the session; switching it off wipes a received password.
+6. Quit runs the wipe.
+7. Single-instance guard.
+8. Local network discovery that is always on, not only while pairing.
+
+Risks: the tray event loop versus tokio, a macOS menu-bar-only app, unsigned builds (Gatekeeper and SmartScreen).
+
+v0.1 needs:
+- a tag-triggered release workflow with checksums;
+- a per-user Windows installer;
+- a decision on signing (or documented install steps);
+- a README rewrite;
+- a version bump and release notes with the known limits, including one peer at a time;
+- SECURITY.md covering passwords;
+- the open manual checks for 2a and 2b.
+
 Order: 2c pairing → 2e password option → 2d tray app + v0.1.
 
 ## Slice 2b.1 — Apple Passwords copies (found in the Mac live test, 2026-12-01)
