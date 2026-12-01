@@ -1,13 +1,31 @@
 //! A clipmesh peer: an iroh endpoint that sends or receives framed text lines.
 
-use anyhow::{Context, anyhow};
-use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
+use std::time::Duration;
+
+use anyhow::{Context, anyhow, bail};
+use iroh::endpoint::{
+    ApplicationClose, Connection, ConnectionError, Incoming, RecvStream, SendStream, VarInt,
+    presets,
+};
 use iroh::{Endpoint, EndpointAddr, RelayMode};
+use tokio::time::timeout;
 
 use crate::frame;
 
 /// Application protocol identifier for the Phase 1 text channel.
 pub const ALPN: &[u8] = b"clipmesh/text/0";
+
+/// Max time for a connection handshake plus opening the text stream.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Max time to write one frame, or for the receiver to confirm the end.
+pub const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// Max time to reach the relay network at startup.
+pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Close code: receiver read everything and the stream ended cleanly.
+const CLOSE_OK: u32 = 0;
+/// Close code: receiver hit an error (bad frame and similar).
+const CLOSE_ERROR: u32 = 1;
 
 /// A local clipmesh peer.
 pub struct Node {
@@ -33,42 +51,61 @@ impl Node {
         self.ep.id().to_string()
     }
 
-    /// Full address (key + current direct addresses), for direct connections.
+    /// Full address (key plus current direct addresses), for direct connections.
     pub fn addr(&self) -> EndpointAddr {
         self.ep.addr()
     }
 
-    /// Waits until the peer is reachable through its relay (needed before sharing the code).
-    pub async fn online(&self) {
-        self.ep.online().await;
-    }
-
-    /// Waits for the next incoming connection and its text stream.
-    pub async fn accept(&self) -> anyhow::Result<LineReceiver> {
-        let incoming = self
-            .ep
-            .accept()
+    /// Waits (bounded) until the peer is reachable through its relay.
+    pub async fn online(&self) -> anyhow::Result<()> {
+        timeout(ONLINE_TIMEOUT, self.ep.online())
             .await
-            .ok_or_else(|| anyhow!("endpoint closed"))?;
-        let conn = incoming.await.context("incoming connection failed")?;
-        let recv = conn.accept_uni().await.context("peer opened no stream")?;
-        Ok(LineReceiver { conn, recv })
+            .map_err(|_| anyhow!("could not reach the network within {ONLINE_TIMEOUT:?}"))
     }
 
-    /// Connects to a peer and opens a text stream to it.
+    /// Waits for the next incoming connection attempt. `None` means the endpoint shut down.
+    pub async fn accept(&self) -> Option<Pending> {
+        self.ep.accept().await.map(|incoming| Pending { incoming })
+    }
+
+    /// Connects to a peer and opens a text stream to it (bounded).
     pub async fn connect(&self, addr: impl Into<EndpointAddr>) -> anyhow::Result<LineSender> {
-        let conn = self
-            .ep
-            .connect(addr, ALPN)
-            .await
-            .context("could not connect to peer")?;
-        let send = conn.open_uni().await.context("could not open stream")?;
+        let addr = addr.into();
+        let (conn, send) = timeout(HANDSHAKE_TIMEOUT, async {
+            let conn = self
+                .ep
+                .connect(addr, ALPN)
+                .await
+                .context("could not connect to peer")?;
+            let send = conn.open_uni().await.context("could not open stream")?;
+            anyhow::Ok((conn, send))
+        })
+        .await
+        .map_err(|_| anyhow!("connecting timed out after {HANDSHAKE_TIMEOUT:?}"))??;
         Ok(LineSender { conn, send })
     }
 
     /// Shuts the peer down cleanly.
     pub async fn close(self) {
         self.ep.close().await;
+    }
+}
+
+/// An incoming connection attempt whose handshake has not finished yet.
+pub struct Pending {
+    incoming: Incoming,
+}
+
+impl Pending {
+    /// Completes the handshake and waits for the text stream (bounded).
+    pub async fn receiver(self) -> anyhow::Result<LineReceiver> {
+        timeout(HANDSHAKE_TIMEOUT, async {
+            let conn = self.incoming.await.context("incoming connection failed")?;
+            let recv = conn.accept_uni().await.context("peer opened no stream")?;
+            anyhow::Ok(LineReceiver { conn, recv })
+        })
+        .await
+        .map_err(|_| anyhow!("handshake timed out after {HANDSHAKE_TIMEOUT:?}"))?
     }
 }
 
@@ -79,18 +116,30 @@ pub struct LineSender {
 }
 
 impl LineSender {
-    /// Sends one line.
+    /// Sends one line (bounded, so a peer that stops reading cannot stall us forever).
     pub async fn send(&mut self, text: &str) -> anyhow::Result<()> {
         let bytes = frame::encode(text)?;
-        self.send.write_all(&bytes).await.context("send failed")?;
+        timeout(IO_TIMEOUT, self.send.write_all(&bytes))
+            .await
+            .map_err(|_| anyhow!("send timed out after {IO_TIMEOUT:?}"))?
+            .context("send failed")?;
         Ok(())
     }
 
-    /// Ends the stream and waits until the receiver has read everything and closed.
+    /// Ends the stream and waits until the receiver confirms it read everything.
     pub async fn finish(mut self) -> anyhow::Result<()> {
         self.send.finish().context("could not finish stream")?;
-        self.conn.closed().await;
-        Ok(())
+        let closed = timeout(IO_TIMEOUT, self.conn.closed())
+            .await
+            .map_err(|_| anyhow!("receiver did not confirm within {IO_TIMEOUT:?}"))?;
+        match closed {
+            ConnectionError::ApplicationClosed(ApplicationClose { error_code, .. })
+                if error_code == VarInt::from_u32(CLOSE_OK) =>
+            {
+                Ok(())
+            }
+            other => bail!("receiver did not confirm delivery: {other}"),
+        }
     }
 }
 
@@ -106,11 +155,14 @@ impl LineReceiver {
         self.conn.remote_id().to_string()
     }
 
-    /// Next line, or `None` when the sender finished. Closes the connection at the end.
+    /// Next line, or `None` when the sender finished. At the end it closes the
+    /// connection and tells the sender whether everything arrived cleanly.
     pub async fn next(&mut self) -> anyhow::Result<Option<String>> {
         let line = frame::read_frame(&mut self.recv).await;
-        if !matches!(line, Ok(Some(_))) {
-            self.conn.close(0u32.into(), b"done");
+        match &line {
+            Ok(Some(_)) => {}
+            Ok(None) => self.conn.close(VarInt::from_u32(CLOSE_OK), b"done"),
+            Err(_) => self.conn.close(VarInt::from_u32(CLOSE_ERROR), b"bad frame"),
         }
         line
     }

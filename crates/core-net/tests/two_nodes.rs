@@ -16,7 +16,8 @@ async fn lines_arrive_in_order() -> anyhow::Result<()> {
         anyhow::Ok(())
     });
 
-    let mut rx = receiver.accept().await?;
+    let pending = receiver.accept().await.expect("endpoint is open");
+    let mut rx = pending.receiver().await?;
     let mut got = Vec::new();
     while let Some(line) = rx.next().await? {
         got.push(line);
