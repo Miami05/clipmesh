@@ -1,4 +1,9 @@
-//! core-net — part of clipmesh. Placeholder until its phase starts.
+//! core-net — clipmesh networking: framing and peer-to-peer connections over iroh.
+
+pub mod frame;
+pub mod node;
+
+pub use node::{ALPN, LineReceiver, LineSender, Node};
 
 /// Name of this crate.
 pub const CRATE_NAME: &str = "core-net";

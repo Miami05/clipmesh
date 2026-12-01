@@ -40,3 +40,17 @@ fn non_unicode_arg_prints_usage_and_fails() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage: clipd"));
 }
+
+#[test]
+fn send_without_code_prints_usage() {
+    let out = clipd(&["send"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage: clipd"));
+}
+
+#[test]
+fn send_with_invalid_code_fails() {
+    let out = clipd(&["send", "not-a-real-code"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid connection code"));
+}
