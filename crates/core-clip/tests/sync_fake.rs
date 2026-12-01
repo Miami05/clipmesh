@@ -141,3 +141,39 @@ async fn sensitive_clip_is_never_sent() -> anyhow::Result<()> {
     node_a.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn marker_added_after_text_still_blocks() -> anyhow::Result<()> {
+    // Some password managers write the text first and the marker a moment later.
+    let poll = Duration::from_millis(50);
+    let node_b = Node::bind(false).await?;
+    let node_a = Node::bind(false).await?;
+    let addr = node_b.addr();
+    let clip_a = MemClipboard::default();
+    let counting_b = Counting::default();
+
+    let b_clip = counting_b.clone();
+    let b_task = tokio::spawn(async move {
+        let pending = node_b.accept().await.expect("endpoint is open");
+        let (tx, rx) = pending.clip_channel().await?;
+        run_sync(b_clip, tx, rx, poll).await
+    });
+    let (tx, rx) = node_a.connect_clip(addr).await?;
+    let a_task = tokio::spawn(run_sync(clip_a.clone(), tx, rx, poll));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    clip_a.clone().set_text("late-marked-secret")?;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    clip_a.set_sensitive(true);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        counting_b.sets.load(Ordering::SeqCst),
+        0,
+        "a clip whose marker arrives shortly after the text must not be sent"
+    );
+
+    a_task.abort();
+    b_task.abort();
+    node_a.close().await;
+    Ok(())
+}

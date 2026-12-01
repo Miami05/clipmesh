@@ -99,6 +99,11 @@ impl LoopGuard {
         true
     }
 
+    /// True if `text` would count as a new local copy (does not record it).
+    pub fn is_new(&self, text: &str) -> bool {
+        !text.is_empty() && self.last != Some(blake3::hash(text.as_bytes()))
+    }
+
     /// Call right after writing a clip received from a peer to the local clipboard,
     /// with what the clipboard now actually holds (it may differ from what was sent).
     pub fn applied_remote(&mut self, text: &str) {

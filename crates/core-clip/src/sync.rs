@@ -36,6 +36,7 @@ pub async fn run_sync<C: Clipboard>(
     if let Ok(Some(current)) = clip.get_text() {
         guard.local_change(&current); // mark as seen, do not send
     }
+    let mut pending: Option<String> = None;
     let mut tick = tokio::time::interval(poll);
     // After sleep/wake, do not fire a burst of missed ticks.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -46,7 +47,9 @@ pub async fn run_sync<C: Clipboard>(
                 Some(Ok(Some(text))) => {
                     // A local copy made since the last poll must go out first,
                     // or the incoming clip would overwrite it unseen.
-                    if let Err(e) = send_local_change(&mut clip, &mut guard, &mut tx).await {
+                    if let Err(e) =
+                        send_local_change(&mut clip, &mut guard, &mut pending, &mut tx, true).await
+                    {
                         break Err(e);
                     }
                     if let Err(e) = clip.set_text(&text) {
@@ -62,7 +65,9 @@ pub async fn run_sync<C: Clipboard>(
                 Some(Err(e)) => break Err(e),
             },
             _ = tick.tick() => {
-                if let Err(e) = send_local_change(&mut clip, &mut guard, &mut tx).await {
+                if let Err(e) =
+                    send_local_change(&mut clip, &mut guard, &mut pending, &mut tx, false).await
+                {
                     break Err(e);
                 }
             }
@@ -73,15 +78,20 @@ pub async fn run_sync<C: Clipboard>(
     result
 }
 
-/// Reads the local clipboard and sends it if it is a new copy.
-async fn send_local_change<C: Clipboard>(
-    clip: &mut C,
-    guard: &mut LoopGuard,
-    tx: &mut ClipTx,
-) -> anyhow::Result<()> {
-    // Markers are checked before AND after reading the text, and the change token
-    // must be the same on both sides: a secret replaced (or arriving) mid-read can
-    // never be paired with the "not sensitive" answer of a different clip.
+/// What one look at the local clipboard found.
+enum Seen {
+    /// Nothing usable (empty, non-text, unreadable, or changed while reading).
+    Nothing,
+    /// Text marked sensitive by a password manager.
+    Sensitive(String),
+    /// Text with no sensitive marker.
+    Clean(String),
+}
+
+/// One consistent look at the clipboard. Markers are checked before AND after
+/// reading the text and the change token must match on both sides, so a marker
+/// can never be paired with a different clip's text.
+fn observe<C: Clipboard>(clip: &mut C, guard: &mut LoopGuard) -> Seen {
     let token_before = clip.change_token();
     let sensitive_before = clip.is_sensitive();
     let text = match clip.get_text() {
@@ -89,27 +99,79 @@ async fn send_local_change<C: Clipboard>(
         // Empty or non-text: the same text copied later counts as new again.
         Ok(None) => {
             guard.reset();
-            return Ok(());
+            return Seen::Nothing;
         }
-        // Unreadable right now (e.g. locked by another app): try next tick.
-        Err(_) => return Ok(()),
+        // Unreadable right now (e.g. locked by another app): try again later.
+        Err(_) => return Seen::Nothing,
     };
     let sensitive_after = clip.is_sensitive();
     if token_before != clip.change_token() {
-        return Ok(()); // clipboard changed while reading: look again next tick
-    }
-    if !guard.local_change(&text) {
-        return Ok(());
+        return Seen::Nothing; // changed while reading: look again later
     }
     if sensitive_before || sensitive_after {
-        // Marked by a password manager: never leaves this device. Already recorded
-        // as seen above, so it will not be sent on a later tick either.
-        eprintln!("skipped sensitive clip");
-        return Ok(());
+        Seen::Sensitive(text)
+    } else {
+        Seen::Clean(text)
     }
+}
+
+/// Sends `text` and records it as seen (unless it is too large).
+async fn send_now(text: &str, guard: &mut LoopGuard, tx: &mut ClipTx) -> anyhow::Result<()> {
+    guard.local_change(text);
     if text.len() > MAX_FRAME {
         eprintln!("skipped a clip larger than 1 MiB");
         return Ok(());
     }
-    tx.send(&text).await
+    tx.send(text).await
+}
+
+/// Reads the local clipboard and sends a new copy once it is confirmed clean.
+///
+/// Some apps write the text first and add the "sensitive" marker a moment later,
+/// so a new clip is only sent after a second clean look: on the next tick, or —
+/// when `flush` is set because a peer clip is about to overwrite it — after a
+/// short pause.
+async fn send_local_change<C: Clipboard>(
+    clip: &mut C,
+    guard: &mut LoopGuard,
+    pending: &mut Option<String>,
+    tx: &mut ClipTx,
+    flush: bool,
+) -> anyhow::Result<()> {
+    match observe(clip, guard) {
+        Seen::Nothing => Ok(()),
+        Seen::Sensitive(text) => {
+            *pending = None;
+            if guard.local_change(&text) {
+                // Never leaves this device; recorded as seen so it is not sent later.
+                eprintln!("skipped sensitive clip");
+            }
+            Ok(())
+        }
+        Seen::Clean(text) if !guard.is_new(&text) => {
+            *pending = None;
+            Ok(())
+        }
+        Seen::Clean(text) if pending.as_deref() == Some(text.as_str()) => {
+            *pending = None;
+            send_now(&text, guard, tx).await
+        }
+        Seen::Clean(text) if flush => {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            *pending = None;
+            match observe(clip, guard) {
+                Seen::Clean(again) if again == text => send_now(&text, guard, tx).await,
+                Seen::Sensitive(again) => {
+                    guard.local_change(&again);
+                    eprintln!("skipped sensitive clip");
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+        Seen::Clean(text) => {
+            *pending = Some(text); // confirm on the next tick
+            Ok(())
+        }
+    }
 }
