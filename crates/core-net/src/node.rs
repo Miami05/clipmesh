@@ -23,9 +23,10 @@ pub const IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Close code: receiver read everything and the stream ended cleanly.
-const CLOSE_OK: u32 = 0;
+/// Nonzero on purpose: 0 is what QUIC sends when a connection is merely dropped.
+const CLOSE_OK: u32 = 1;
 /// Close code: receiver hit an error (bad frame and similar).
-const CLOSE_ERROR: u32 = 1;
+const CLOSE_ERROR: u32 = 2;
 
 /// A local clipmesh peer.
 pub struct Node {
@@ -97,15 +98,18 @@ pub struct Pending {
 }
 
 impl Pending {
-    /// Completes the handshake and waits for the text stream (bounded).
+    /// Completes the handshake (bounded) and waits for the text stream.
+    ///
+    /// Only the handshake has a deadline: QUIC announces a stream on its first write,
+    /// so waiting for the stream means waiting for the user to type. Dead peers are
+    /// caught by QUIC's idle timeout instead.
     pub async fn receiver(self) -> anyhow::Result<LineReceiver> {
-        timeout(HANDSHAKE_TIMEOUT, async {
-            let conn = self.incoming.await.context("incoming connection failed")?;
-            let recv = conn.accept_uni().await.context("peer opened no stream")?;
-            anyhow::Ok(LineReceiver { conn, recv })
-        })
-        .await
-        .map_err(|_| anyhow!("handshake timed out after {HANDSHAKE_TIMEOUT:?}"))?
+        let conn = timeout(HANDSHAKE_TIMEOUT, self.incoming)
+            .await
+            .map_err(|_| anyhow!("handshake timed out after {HANDSHAKE_TIMEOUT:?}"))?
+            .context("incoming connection failed")?;
+        let recv = conn.accept_uni().await.context("peer opened no stream")?;
+        Ok(LineReceiver { conn, recv })
     }
 }
 
