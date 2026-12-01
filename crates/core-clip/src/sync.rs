@@ -37,6 +37,8 @@ pub async fn run_sync<C: Clipboard>(
         guard.local_change(&current); // mark as seen, do not send
     }
     let mut tick = tokio::time::interval(poll);
+    // After sleep/wake, do not fire a burst of missed ticks.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let result = loop {
         tokio::select! {

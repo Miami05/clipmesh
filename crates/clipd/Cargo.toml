@@ -12,4 +12,4 @@ arboard = { version = "3", default-features = false }
 core-clip = { version = "0.0.1", path = "../core-clip" }
 core-net = { version = "0.0.1", path = "../core-net" }
 iroh = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "time", "signal"] }
