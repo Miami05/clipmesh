@@ -102,6 +102,14 @@ Linux (`x-kde-passwordManagerHint`) comes with Phase 8.
 - **Setting:** `clipd sync --with-passwords` until the tray app (2d) has a checkbox; stored per device in the config file.
 - [ ] Tests: sensitive clip not sent when off; sent and flagged when on; receiver clears after the timeout (fake clipboard with a short timeout); marker-writing verified live with `clipd check-clipboard` on the receiver.
 
+**Built 2026-12-01** (branch `phase2e-password-sync`):
+- Wire: every clip frame starts with a kind character (`t` text, `p` password) instead of a JSON envelope (no serde needed); ALPN `clipmesh/clip/1`, hello `clipmesh-clip-hello/1`. `ClipRx::recv` returns `Clip { text, sensitive }`; `ClipTx::send_clip(text, sensitive)`.
+- **Both devices must opt in** (my call, safer than sender-only): the sender sends passwords only with `--with-passwords`, and the receiver applies them only with `--with-passwords`; otherwise it prints "did not take a password ...".
+- Receiver: `Clipboard::set_secret` writes with arboard's `exclude_from_history` (macOS ConcealedType; Windows history + cloud + monitoring formats; Linux KDE password hint). A timer in `run_sync_with` clears it after `SECRET_TTL` (30 s) if the clipboard still holds it (a newer copy is left alone). It is also cleared when the session ends (disconnect, `forget`) and on Ctrl+C (`SystemClipboard::wipe_secret`).
+- [x] Tests: `password_moves_when_both_opt_in_and_is_cleared`, `receiver_without_opt_in_drops_passwords`, the existing `sensitive_clip_is_never_sent` (default off), `clip_kinds_parse`, CLI `sync_with_passwords_flag_is_accepted_and_typos_are_not`.
+- Accepted limits: an old (clip/0) peer just never connects; there's no "please update" message (pre-v0.1, both devices are updated together). The setting is a flag only; storing it per device is for the 2d tray checkbox. A short disconnect clears the received password early (fail safe).
+- [ ] Live: Mac Passwords → Windows (Win+V history must NOT show it; gone after 30 s), and Windows → Mac.
+
 Order: 2c pairing → 2e password option → 2d tray app + v0.1.
 
 ## Slice 2b.1 — Apple Passwords copies (found in the Mac live test, 2026-12-01)

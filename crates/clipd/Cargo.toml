@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 anyhow = "1"
 arboard = { version = "3", default-features = false }
+blake3 = "1"
 core-clip = { version = "0.0.1", path = "../core-clip" }
 core-net = { version = "0.0.1", path = "../core-net" }
 iroh = "1"

@@ -10,11 +10,27 @@ use crate::frame;
 use crate::node::{CLOSE_OK, CLOSE_REFUSED, HANDSHAKE_TIMEOUT, IO_TIMEOUT, Node, Pending};
 
 /// Application protocol identifier for clipboard sync.
-pub const CLIP_ALPN: &[u8] = b"clipmesh/clip/0";
+/// `/1`: every clip carries a kind tag (normal text or password).
+pub const CLIP_ALPN: &[u8] = b"clipmesh/clip/1";
 
 /// First frame the connecting side sends. QUIC only announces a stream on its first
 /// write, so this lets the accepting side start without waiting for a real copy.
-const HELLO: &str = "clipmesh-clip-hello/0";
+const HELLO: &str = "clipmesh-clip-hello/1";
+
+/// Kind tags: the first character of every clip frame.
+const KIND_TEXT: char = 't';
+const KIND_PASSWORD: char = 'p';
+
+/// The largest clip text that fits in one frame (after its kind tag).
+pub const MAX_CLIP: usize = crate::frame::MAX_FRAME - 1;
+
+/// One clip received from the peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Clip {
+    pub text: String,
+    /// Copied from a password manager on the other device.
+    pub sensitive: bool,
+}
 
 /// Sending half of a clip channel.
 pub struct ClipTx {
@@ -120,9 +136,15 @@ impl ClipTx {
         }
     }
 
-    /// Sends one clip (bounded).
+    /// Sends one normal clip (bounded).
     pub async fn send(&mut self, text: &str) -> anyhow::Result<()> {
-        let bytes = frame::encode(text)?;
+        self.send_clip(text, false).await
+    }
+
+    /// Sends one clip; `sensitive` marks it as a password (bounded).
+    pub async fn send_clip(&mut self, text: &str, sensitive: bool) -> anyhow::Result<()> {
+        let kind = if sensitive { KIND_PASSWORD } else { KIND_TEXT };
+        let bytes = frame::encode(&format!("{kind}{text}"))?;
         timeout(IO_TIMEOUT, self.send.write_all(&bytes))
             .await
             .map_err(|_| anyhow!("send timed out after {IO_TIMEOUT:?}"))?
@@ -141,7 +163,39 @@ impl ClipRx {
     /// Next clip from the peer; `None` when the peer finished its stream.
     /// An error means the connection broke (or the peer sent a bad frame).
     /// Not cancel-safe: drive it from its own task.
-    pub async fn recv(&mut self) -> anyhow::Result<Option<String>> {
-        frame::read_frame(&mut self.recv).await
+    pub async fn recv(&mut self) -> anyhow::Result<Option<Clip>> {
+        let Some(frame) = frame::read_frame(&mut self.recv).await? else {
+            return Ok(None);
+        };
+        parse_clip(frame).map(Some)
+    }
+}
+
+fn parse_clip(mut frame: String) -> anyhow::Result<Clip> {
+    let sensitive = match frame.chars().next() {
+        Some(KIND_TEXT) => false,
+        Some(KIND_PASSWORD) => true,
+        _ => bail!("peer sent a clip of unknown kind"),
+    };
+    frame.remove(0);
+    Ok(Clip {
+        text: frame,
+        sensitive,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_kinds_parse() {
+        let c = parse_clip("tabc".into()).unwrap();
+        assert_eq!((c.text.as_str(), c.sensitive), ("abc", false));
+        let c = parse_clip("pé".into()).unwrap();
+        assert_eq!((c.text.as_str(), c.sensitive), ("é", true));
+        assert_eq!(parse_clip("t".into()).unwrap().text, "");
+        assert!(parse_clip(String::new()).is_err());
+        assert!(parse_clip("xabc".into()).is_err());
     }
 }

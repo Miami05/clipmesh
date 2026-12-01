@@ -10,13 +10,13 @@ async fn both_directions() -> anyhow::Result<()> {
         let pending = b.accept().await.expect("endpoint is open");
         let (mut tx, mut rx) = pending.clip_channel().await?;
         tx.send("b1").await?;
-        let got = rx.recv().await?;
+        let got = rx.recv().await?.map(|c| c.text);
         anyhow::Ok((b, tx, got))
     });
 
     let (mut tx, mut rx) = a.connect_clip(addr).await?;
     tx.send("a1").await?;
-    let got_a = rx.recv().await?;
+    let got_a = rx.recv().await?.map(|c| c.text);
     let (b, b_tx, got_b) = b_task.await??;
 
     assert_eq!(got_a.as_deref(), Some("b1"));
