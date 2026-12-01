@@ -33,6 +33,14 @@ pub fn dir() -> anyhow::Result<PathBuf> {
         }
     };
     fs::create_dir_all(&d).with_context(|| format!("cannot create {}", d.display()))?;
+    // The folder holds the device key: owner only (Unix). On Windows the
+    // per-user %APPDATA% already is.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("cannot protect {}", d.display()))?;
+    }
     Ok(d)
 }
 
@@ -59,9 +67,12 @@ pub fn device_key(dir: &Path) -> anyhow::Result<SecretKey> {
 
 /// Writes a file only the owner can read, via a temp file + rename.
 fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
-    let tmp = path.with_extension("tmp");
+    // Fresh temp file per process: an old or planted file is never reused, so the
+    // owner-only mode always applies.
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
