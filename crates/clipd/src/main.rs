@@ -12,7 +12,7 @@ use core_net::{LineReceiver, Node};
 use iroh::EndpointId;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const USAGE: &str = "usage: clipd --version | clipd listen | clipd send <connection-code> | clipd sync [<connection-code>]";
+const USAGE: &str = "usage: clipd --version | clipd listen | clipd send <connection-code> | clipd sync [<connection-code>] | clipd check-clipboard";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -32,16 +32,7 @@ async fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         },
-        ["check-clipboard"] => {
-            // Diagnostic: would the current clip be sent?
-            let verdict = if sensitive::current_clip_is_sensitive() {
-                "sensitive - would NOT be sent"
-            } else {
-                "normal - would be sent"
-            };
-            println!("current clip: {verdict}");
-            return ExitCode::SUCCESS;
-        }
+        ["check-clipboard"] => check_clipboard().await,
         ["sync"] => sync_wait().await,
         ["sync", code] => match code.parse::<EndpointId>() {
             Ok(id) => sync_connect(id).await,
@@ -125,20 +116,66 @@ async fn send(id: EndpointId) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Diagnostic: waits for the next copy and says whether sync would send it.
+async fn check_clipboard() -> anyhow::Result<()> {
+    let mut clip = SystemClipboard::open()?;
+    let start = clip.change_token();
+    // Remember the app in front now, so only the next copy is attributed.
+    let now_sensitive = clip.is_sensitive();
+    if start.is_some() {
+        eprintln!("copy something now (waiting up to 60 s)...");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        while clip.change_token() == start {
+            if tokio::time::Instant::now() > deadline {
+                anyhow::bail!("nothing was copied within 60 s");
+            }
+            // Same pace as sync, so the verdict matches what sync would do.
+            tokio::time::sleep(DEFAULT_POLL).await;
+        }
+    }
+    let sensitive = if start.is_some() {
+        clip.is_sensitive()
+    } else {
+        now_sensitive
+    };
+    if let Some(app) = clip.source.app() {
+        writeln!(std::io::stdout(), "copied in: {app}")?;
+    }
+    let verdict = if sensitive {
+        "sensitive - would NOT be sent"
+    } else {
+        "normal - would be sent"
+    };
+    writeln!(std::io::stdout(), "current clip: {verdict}")?;
+    Ok(())
+}
+
 /// The real system clipboard (text only).
-struct SystemClipboard(arboard::Clipboard);
+struct SystemClipboard {
+    cb: arboard::Clipboard,
+    /// Which app the current clip was copied in (Apple Passwords adds no marker).
+    source: sensitive::SourceTracker,
+}
 
 impl SystemClipboard {
     fn open() -> anyhow::Result<Self> {
-        Ok(Self(arboard::Clipboard::new().map_err(|e| {
-            anyhow::anyhow!("cannot open the clipboard: {e}")
-        })?))
+        let cb = arboard::Clipboard::new()
+            .map_err(|e| anyhow::anyhow!("cannot open the clipboard: {e}"))?;
+        Ok(Self {
+            cb,
+            source: sensitive::SourceTracker::default(),
+        })
     }
 }
 
 impl Clipboard for SystemClipboard {
     fn is_sensitive(&mut self) -> bool {
-        sensitive::current_clip_is_sensitive()
+        // Both checks always run, so the tracker sees every change.
+        let marked = sensitive::current_clip_is_sensitive();
+        let from_password_app = self
+            .source
+            .update(sensitive::change_token(), sensitive::frontmost_app);
+        marked || from_password_app
     }
 
     fn change_token(&mut self) -> Option<u64> {
@@ -146,7 +183,7 @@ impl Clipboard for SystemClipboard {
     }
 
     fn get_text(&mut self) -> anyhow::Result<Option<String>> {
-        match self.0.get_text() {
+        match self.cb.get_text() {
             Ok(t) => Ok(Some(t)),
             Err(arboard::Error::ContentNotAvailable) => Ok(None),
             Err(e) => Err(anyhow::anyhow!("cannot read the clipboard: {e}")),
@@ -158,7 +195,7 @@ impl Clipboard for SystemClipboard {
         // for a moment: retry a few times before giving up.
         let mut last_err = None;
         for attempt in 0..5u64 {
-            match self.0.set_text(text.to_owned()) {
+            match self.cb.set_text(text.to_owned()) {
                 Ok(()) => return Ok(()),
                 Err(arboard::Error::ClipboardOccupied) => {
                     last_err = Some(arboard::Error::ClipboardOccupied);
