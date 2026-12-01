@@ -60,3 +60,7 @@
 
 ## Slices 2b–2d
 Planned in detail when 2a is merged (each gets its own section here, same format).
+
+### Deferred from Sol review of 2a (2026-12-01)
+- Partial-frame stall by a malicious peer: 2c pairing refuses unknown peers.
+- Close right after send may drop queued clips: only happens when sync is already ending.

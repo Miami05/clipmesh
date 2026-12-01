@@ -41,7 +41,7 @@ async fn text_receiver_rejects_clip_connections() -> anyhow::Result<()> {
     });
     let _ = a.connect_clip(addr).await;
     assert!(
-        b_task.await?,
+        tokio::time::timeout(std::time::Duration::from_secs(10), b_task).await??,
         "a text receiver must refuse a clip-sync connection"
     );
     a.close().await;

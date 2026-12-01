@@ -42,26 +42,25 @@ pub async fn run_sync<C: Clipboard>(
         tokio::select! {
             msg = incoming.recv() => match msg {
                 Some(Ok(Some(text))) => {
+                    // A local copy made since the last poll must go out first,
+                    // or the incoming clip would overwrite it unseen.
+                    if let Err(e) = send_local_change(&mut clip, &mut guard, &mut tx).await {
+                        break Err(e);
+                    }
                     if let Err(e) = clip.set_text(&text) {
                         eprintln!("could not write clipboard: {e:#}");
                         continue;
                     }
-                    guard.applied_remote(&text);
+                    // Remember what the clipboard really holds now: the OS may have
+                    // normalised it (line endings, NUL), and that must not echo back.
+                    let readback = clip.get_text().ok().flatten();
+                    guard.applied_remote(readback.as_deref().unwrap_or(&text));
                 }
                 Some(Ok(None)) | None => break Ok(()),
                 Some(Err(e)) => break Err(e),
             },
             _ = tick.tick() => {
-                // Unreadable or non-text clipboard: skip quietly, try next tick.
-                let Ok(Some(text)) = clip.get_text() else { continue };
-                if !guard.local_change(&text) {
-                    continue;
-                }
-                if text.len() > MAX_FRAME {
-                    eprintln!("skipped a clip larger than 1 MiB");
-                    continue;
-                }
-                if let Err(e) = tx.send(&text).await {
+                if let Err(e) = send_local_change(&mut clip, &mut guard, &mut tx).await {
                     break Err(e);
                 }
             }
@@ -70,4 +69,30 @@ pub async fn run_sync<C: Clipboard>(
     reader.abort();
     tx.close();
     result
+}
+
+/// Reads the local clipboard and sends it if it is a new copy.
+async fn send_local_change<C: Clipboard>(
+    clip: &mut C,
+    guard: &mut LoopGuard,
+    tx: &mut ClipTx,
+) -> anyhow::Result<()> {
+    let text = match clip.get_text() {
+        Ok(Some(text)) => text,
+        // Empty or non-text: the same text copied later counts as new again.
+        Ok(None) => {
+            guard.reset();
+            return Ok(());
+        }
+        // Unreadable right now (e.g. locked by another app): try next tick.
+        Err(_) => return Ok(()),
+    };
+    if !guard.local_change(&text) {
+        return Ok(());
+    }
+    if text.len() > MAX_FRAME {
+        eprintln!("skipped a clip larger than 1 MiB");
+        return Ok(());
+    }
+    tx.send(&text).await
 }

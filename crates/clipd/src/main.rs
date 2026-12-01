@@ -134,9 +134,23 @@ impl Clipboard for SystemClipboard {
     }
 
     fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
-        self.0
-            .set_text(text.to_owned())
-            .map_err(|e| anyhow::anyhow!("cannot write the clipboard: {e}"))
+        // Another app (e.g. a Windows clipboard manager) may hold the clipboard
+        // for a moment: retry a few times before giving up.
+        let mut last_err = None;
+        for attempt in 0..5u64 {
+            match self.0.set_text(text.to_owned()) {
+                Ok(()) => return Ok(()),
+                Err(arboard::Error::ClipboardOccupied) => {
+                    last_err = Some(arboard::Error::ClipboardOccupied);
+                    std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
+                }
+                Err(e) => return Err(anyhow::anyhow!("cannot write the clipboard: {e}")),
+            }
+        }
+        Err(anyhow::anyhow!(
+            "cannot write the clipboard: {}",
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        ))
     }
 }
 
@@ -148,13 +162,15 @@ async fn sync_wait() -> anyhow::Result<()> {
     node.online().await?;
     writeln!(std::io::stdout(), "connection code: {}", node.id())?;
     eprintln!("waiting for the other computer: run  clipd sync <code>  there");
+    // One clipboard handle for the whole run: on Linux/X11, dropping it can erase
+    // a clip we just received.
+    let mut clip = SystemClipboard::open()?;
     while let Some(pending) = node.accept().await {
         match pending.clip_channel().await {
             Ok((tx, rx)) => {
                 let peer = tx.peer();
                 eprintln!("syncing with {peer} - copy something on either computer");
-                let clip = SystemClipboard::open()?;
-                match run_sync(clip, tx, rx, DEFAULT_POLL).await {
+                match run_sync(&mut clip, tx, rx, DEFAULT_POLL).await {
                     Ok(()) => eprintln!("stopped syncing with {peer}"),
                     Err(e) => eprintln!("sync with {peer} ended: {e:#}"),
                 }
