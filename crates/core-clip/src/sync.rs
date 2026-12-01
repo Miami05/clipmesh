@@ -92,6 +92,12 @@ async fn send_local_change<C: Clipboard>(
     if !guard.local_change(&text) {
         return Ok(());
     }
+    if clip.is_sensitive() {
+        // Marked by a password manager: never leaves this device. Already recorded
+        // as seen above, so it will not be sent on a later tick either.
+        eprintln!("skipped sensitive clip");
+        return Ok(());
+    }
     if text.len() > MAX_FRAME {
         eprintln!("skipped a clip larger than 1 MiB");
         return Ok(());

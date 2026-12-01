@@ -1,5 +1,7 @@
 //! clipd — the clipmesh command-line tool and (later) background daemon.
 
+mod sensitive;
+
 use std::ffi::OsString;
 use std::io::Write;
 use std::process::ExitCode;
@@ -30,6 +32,16 @@ async fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         },
+        ["check-clipboard"] => {
+            // Diagnostic: would the current clip be sent?
+            let verdict = if sensitive::current_clip_is_sensitive() {
+                "sensitive - would NOT be sent"
+            } else {
+                "normal - would be sent"
+            };
+            println!("current clip: {verdict}");
+            return ExitCode::SUCCESS;
+        }
         ["sync"] => sync_wait().await,
         ["sync", code] => match code.parse::<EndpointId>() {
             Ok(id) => sync_connect(id).await,
@@ -125,6 +137,10 @@ impl SystemClipboard {
 }
 
 impl Clipboard for SystemClipboard {
+    fn is_sensitive(&mut self) -> bool {
+        sensitive::current_clip_is_sensitive()
+    }
+
     fn get_text(&mut self) -> anyhow::Result<Option<String>> {
         match self.0.get_text() {
             Ok(t) => Ok(Some(t)),

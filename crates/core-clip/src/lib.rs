@@ -14,6 +14,11 @@ pub trait Clipboard {
     fn get_text(&mut self) -> anyhow::Result<Option<String>>;
     /// Replaces the clipboard with `text`.
     fn set_text(&mut self, text: &str) -> anyhow::Result<()>;
+    /// True if the current clip is marked sensitive (password managers mark their
+    /// copies). Sensitive clips are never sent.
+    fn is_sensitive(&mut self) -> bool {
+        false
+    }
 }
 
 impl<T: Clipboard + ?Sized> Clipboard for &mut T {
@@ -23,15 +28,31 @@ impl<T: Clipboard + ?Sized> Clipboard for &mut T {
     fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
         (**self).set_text(text)
     }
+    fn is_sensitive(&mut self) -> bool {
+        (**self).is_sensitive()
+    }
 }
 
 /// In-memory clipboard for tests. Clones share the same contents.
 #[derive(Clone, Default)]
 pub struct MemClipboard {
     inner: Arc<Mutex<Option<String>>>,
+    sensitive: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl MemClipboard {
+    /// Marks the current contents as sensitive (like a password manager would).
+    pub fn set_sensitive(&self, on: bool) {
+        self.sensitive
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Clipboard for MemClipboard {
+    fn is_sensitive(&mut self) -> bool {
+        self.sensitive.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn get_text(&mut self) -> anyhow::Result<Option<String>> {
         Ok(self
             .inner
