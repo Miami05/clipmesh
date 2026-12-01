@@ -17,6 +17,60 @@ pub fn change_token() -> Option<u64> {
     imp::change_token()
 }
 
+/// Apps whose copies are treated as sensitive even without a marker
+/// (Apple's Passwords app adds none). macOS bundle identifiers.
+const PASSWORD_APPS: [&str; 5] = [
+    "com.apple.Passwords",
+    "com.apple.keychainaccess",
+    "com.1password.1password",
+    "com.bitwarden.desktop",
+    "org.keepassxc.keepassxc",
+];
+
+/// The app in front right now (macOS bundle id); `None` if unknown or not macOS.
+pub fn frontmost_app() -> Option<String> {
+    imp::frontmost_app()
+}
+
+/// True if `app` (from [`frontmost_app`]) is a password manager.
+pub fn is_password_app(app: &str) -> bool {
+    PASSWORD_APPS.iter().any(|p| p.eq_ignore_ascii_case(app))
+}
+
+/// Reads the bundle id from `lsappinfo info -only bundleid` output,
+/// e.g. `"CFBundleIdentifier"="com.apple.Passwords"`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_bundle_id(out: &str) -> Option<String> {
+    let (_, value) = out.trim().split_once('=')?;
+    let id = value.trim().trim_matches('"');
+    (!id.is_empty() && !id.contains("NULL")).then(|| id.to_owned())
+}
+
+/// Remembers which app was in front when the clipboard last changed.
+#[derive(Default)]
+pub struct SourceTracker {
+    token: Option<u64>,
+    app: Option<String>,
+}
+
+impl SourceTracker {
+    /// Call with the current change token. `front` is asked only when the token
+    /// changed, so a copy is attributed to the app in front at that moment.
+    /// Returns true if the current clip came from a password manager.
+    pub fn update(&mut self, token: Option<u64>, front: impl FnOnce() -> Option<String>) -> bool {
+        if token.is_some() && token != self.token {
+            self.token = token;
+            self.app = front();
+        }
+        self.app.as_deref().is_some_and(is_password_app)
+    }
+
+    /// The app the current clip was copied in, if known.
+    pub fn app(&self) -> Option<&str> {
+        self.app.as_deref()
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use objc2_app_kit::NSPasteboard;
@@ -50,6 +104,27 @@ mod imp {
             objc2::rc::autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount() as u64)
         })
         .ok()
+    }
+
+    /// Asks LaunchServices directly: NSWorkspace's frontmostApplication goes stale
+    /// in a command-line process that runs no main run loop.
+    pub fn frontmost_app() -> Option<String> {
+        let asn = lsappinfo(&["front"])?;
+        let asn = asn.trim();
+        if asn.is_empty() {
+            return None;
+        }
+        super::parse_bundle_id(&lsappinfo(&["info", "-only", "bundleid", asn])?)
+    }
+
+    fn lsappinfo(args: &[&str]) -> Option<String> {
+        let out = std::process::Command::new("/usr/bin/lsappinfo")
+            .args(args)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     }
 }
 
@@ -105,6 +180,11 @@ mod imp {
         Some(u64::from(unsafe { GetClipboardSequenceNumber() }))
     }
 
+    /// Windows password managers mark their copies; no app check needed yet.
+    pub fn frontmost_app() -> Option<String> {
+        None
+    }
+
     /// Reads a DWORD clipboard format. `None` if it could not be read for any reason.
     fn dword_is_zero(fmt: u32) -> Option<bool> {
         for attempt in 0..3u64 {
@@ -144,5 +224,41 @@ mod imp {
 
     pub fn change_token() -> Option<u64> {
         None
+    }
+
+    pub fn frontmost_app() -> Option<String> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_lsappinfo_output() {
+        assert_eq!(
+            parse_bundle_id("\"CFBundleIdentifier\"=\"com.apple.Passwords\"\n").as_deref(),
+            Some("com.apple.Passwords")
+        );
+        assert_eq!(parse_bundle_id(""), None);
+        assert_eq!(parse_bundle_id("\"CFBundleIdentifier\"=[ NULL ]"), None);
+    }
+
+    #[test]
+    fn copy_in_password_app_is_sensitive() {
+        let mut t = SourceTracker::default();
+        assert!(!t.update(Some(1), || Some("com.apple.Terminal".into())));
+        assert!(t.update(Some(2), || Some("com.apple.Passwords".into())));
+        // Same clip, now another app is in front: still from the Passwords app.
+        assert!(t.update(Some(2), || panic!("must not ask again")));
+        assert!(!t.update(Some(3), || Some("com.apple.Safari".into())));
+        assert!(!t.update(Some(4), || None));
+    }
+
+    #[test]
+    fn unknown_token_never_asks() {
+        let mut t = SourceTracker::default();
+        assert!(!t.update(None, || panic!("must not ask")));
     }
 }
