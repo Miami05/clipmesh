@@ -141,6 +141,10 @@ impl Clipboard for SystemClipboard {
         sensitive::current_clip_is_sensitive()
     }
 
+    fn change_token(&mut self) -> Option<u64> {
+        sensitive::change_token()
+    }
+
     fn get_text(&mut self) -> anyhow::Result<Option<String>> {
         match self.0.get_text() {
             Ok(t) => Ok(Some(t)),
