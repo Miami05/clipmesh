@@ -126,11 +126,19 @@ pub async fn run_sync_with<C: Clipboard>(
                         eprintln!("could not write clipboard: {e:#}");
                         // A half-written password (text on the clipboard, markers
                         // missing) must not stay there or be sent back as text.
-                        if peer.sensitive
-                            && let Ok(Some(t)) = clip.get_text()
-                            && t == peer.text
-                        {
-                            let _ = clip.clear();
+                        // Record whatever of it landed (Windows may have cut it at
+                        // a NUL) as seen, so it is never sent on, and clear it at
+                        // once through the retrying wipe.
+                        if peer.sensitive {
+                            let landed = match clip.get_text() {
+                                Ok(Some(t)) if !t.is_empty() && peer.text.starts_with(&t) => t,
+                                _ => peer.text.clone(),
+                            };
+                            guard.applied_remote(&landed);
+                            secret = Some(Secret {
+                                until: Instant::now(),
+                                hash: blake3::hash(landed.as_bytes()),
+                            });
                         }
                         continue;
                     }
