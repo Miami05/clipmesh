@@ -24,19 +24,20 @@ pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Close code: receiver read everything and the stream ended cleanly.
 /// Nonzero on purpose: 0 is what QUIC sends when a connection is merely dropped.
-const CLOSE_OK: u32 = 1;
+pub(crate) const CLOSE_OK: u32 = 1;
 /// Close code: receiver hit an error (bad frame and similar).
 const CLOSE_ERROR: u32 = 2;
 
 /// A local clipmesh peer.
 pub struct Node {
-    ep: Endpoint,
+    pub(crate) ep: Endpoint,
 }
 
 impl Node {
     /// Starts a peer. `relay = false` keeps it to direct connections (used in tests).
     pub async fn bind(relay: bool) -> anyhow::Result<Node> {
-        let mut builder = Endpoint::builder(presets::N0).alpns(vec![ALPN.to_vec()]);
+        let mut builder = Endpoint::builder(presets::N0)
+            .alpns(vec![ALPN.to_vec(), crate::clipchan::CLIP_ALPN.to_vec()]);
         if !relay {
             builder = builder.relay_mode(RelayMode::Disabled);
         }
@@ -94,7 +95,7 @@ impl Node {
 
 /// An incoming connection attempt whose handshake has not finished yet.
 pub struct Pending {
-    incoming: Incoming,
+    pub(crate) incoming: Incoming,
 }
 
 impl Pending {
@@ -108,6 +109,9 @@ impl Pending {
             .await
             .map_err(|_| anyhow!("handshake timed out after {HANDSHAKE_TIMEOUT:?}"))?
             .context("incoming connection failed")?;
+        if conn.alpn() != ALPN {
+            bail!("peer did not ask for the text channel");
+        }
         let recv = conn.accept_uni().await.context("peer opened no stream")?;
         Ok(LineReceiver { conn, recv })
     }

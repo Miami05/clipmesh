@@ -1,7 +1,88 @@
-//! core-clip — part of clipmesh. Placeholder until its phase starts.
+//! core-clip — clipboard model for clipmesh: the `Clipboard` abstraction, a loop
+//! guard that stops clips bouncing between devices, and the sync loop.
+
+use std::sync::{Arc, Mutex};
+
+pub mod sync;
 
 /// Name of this crate.
 pub const CRATE_NAME: &str = "core-clip";
+
+/// A system clipboard (text only for now).
+pub trait Clipboard {
+    /// Current text on the clipboard; `None` if empty or not text.
+    fn get_text(&mut self) -> anyhow::Result<Option<String>>;
+    /// Replaces the clipboard with `text`.
+    fn set_text(&mut self, text: &str) -> anyhow::Result<()>;
+}
+
+impl<T: Clipboard + ?Sized> Clipboard for &mut T {
+    fn get_text(&mut self) -> anyhow::Result<Option<String>> {
+        (**self).get_text()
+    }
+    fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
+        (**self).set_text(text)
+    }
+}
+
+/// In-memory clipboard for tests. Clones share the same contents.
+#[derive(Clone, Default)]
+pub struct MemClipboard {
+    inner: Arc<Mutex<Option<String>>>,
+}
+
+impl Clipboard for MemClipboard {
+    fn get_text(&mut self) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("clipboard lock poisoned"))?
+            .clone())
+    }
+
+    fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
+        *self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("clipboard lock poisoned"))? = Some(text.to_owned());
+        Ok(())
+    }
+}
+
+/// Remembers the last clip seen (local or remote) by hash, so that the same text is
+/// sent only once and a clip received from a peer is never sent back.
+#[derive(Default)]
+pub struct LoopGuard {
+    last: Option<blake3::Hash>,
+}
+
+impl LoopGuard {
+    /// Call with the current local clipboard text. Returns true if it is a new local
+    /// copy that should be sent to peers.
+    pub fn local_change(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let h = blake3::hash(text.as_bytes());
+        if self.last == Some(h) {
+            return false;
+        }
+        self.last = Some(h);
+        true
+    }
+
+    /// Call right after writing a clip received from a peer to the local clipboard,
+    /// with what the clipboard now actually holds (it may differ from what was sent).
+    pub fn applied_remote(&mut self, text: &str) {
+        self.last = Some(blake3::hash(text.as_bytes()));
+    }
+
+    /// Call when the clipboard is seen empty or holding non-text, so that copying the
+    /// same text again later counts as a new copy.
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -10,5 +91,50 @@ mod tests {
     #[test]
     fn crate_name_matches() {
         assert_eq!(CRATE_NAME, "core-clip");
+    }
+
+    #[test]
+    fn new_copy_is_sent() {
+        let mut g = LoopGuard::default();
+        assert!(g.local_change("a"));
+        assert!(g.local_change("b"));
+    }
+
+    #[test]
+    fn same_copy_twice_sent_once() {
+        let mut g = LoopGuard::default();
+        assert!(g.local_change("a"));
+        assert!(!g.local_change("a"));
+    }
+
+    #[test]
+    fn remote_clip_is_not_echoed() {
+        let mut g = LoopGuard::default();
+        g.applied_remote("from peer");
+        assert!(!g.local_change("from peer"));
+        assert!(g.local_change("typed locally"));
+    }
+
+    #[test]
+    fn same_text_after_clear_is_sent_again() {
+        let mut g = LoopGuard::default();
+        assert!(g.local_change("a"));
+        g.reset();
+        assert!(g.local_change("a"));
+    }
+
+    #[test]
+    fn empty_text_is_ignored() {
+        let mut g = LoopGuard::default();
+        assert!(!g.local_change(""));
+    }
+
+    #[test]
+    fn mem_clipboard_clones_share_contents() {
+        let mut a = MemClipboard::default();
+        let mut b = a.clone();
+        assert_eq!(a.get_text().unwrap(), None);
+        b.set_text("x").unwrap();
+        assert_eq!(a.get_text().unwrap().as_deref(), Some("x"));
     }
 }

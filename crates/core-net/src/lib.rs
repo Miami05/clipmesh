@@ -1,7 +1,10 @@
 //! core-net — clipmesh networking: framing and peer-to-peer connections over iroh.
 
+pub mod clipchan;
 pub mod frame;
 pub mod node;
+
+pub use clipchan::{CLIP_ALPN, ClipRx, ClipTx};
 
 pub use node::{ALPN, LineReceiver, LineSender, Node, Pending};
 
