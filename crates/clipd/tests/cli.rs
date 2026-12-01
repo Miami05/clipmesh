@@ -27,3 +27,16 @@ fn no_args_prints_usage_and_fails() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage: clipd"));
 }
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_arg_prints_usage_and_fails() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let out = Command::new(env!("CARGO_BIN_EXE_clipd"))
+        .arg(OsStr::from_bytes(&[0xff, 0xfe]))
+        .output()
+        .expect("failed to run clipd");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage: clipd"));
+}
