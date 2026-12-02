@@ -151,6 +151,13 @@
   - Host cancelled or quit at the last step: the joiner takes its own save back when its `saved` cannot be sent or the host closes with anything but `CLOSE_OK` (silence still keeps it, as documented).
   - The Show code pane hides the code whenever the engine leaves "waiting" (joining, idle).
   - `clipmesh-tray --quit` with no copy running exits before the engine starts.
+- **Astra/Fable review (2026-12-03), fixed:**
+  - A failed or cancelled re-pair no longer brings back a device that was forgotten meanwhile: `FileStore::undo` leaves a device that is gone from the list gone. Test `failed_repair_vs_forget`.
+  - Provisional pairings: a save is provisional until the other side confirms (`PairStore::keep`: H on J's `saved`, J on H's `CLOSE_OK`). The engine trusts a device for sync only if it is paired and not provisional (`pair::Provisional`, in memory), so an attempt that is rolled back never synced. Tests `saves_are_provisional_until_kept`, `a_pairing_not_confirmed_yet_cannot_sync`, and the `finals` checks in `pairing.rs`.
+  - Passwords off fails closed: off (and the wipe) applies live first, then the save is tried; a failed save comes back as an error that the tray shows as a notice in the menu and window ("Not saved: ..."). On applies only once saved. The tick always shows the engine's value. Test `passwords_off_when_save_fails`.
+  - Sleep vs. start: `apps/tray/src/lifecycle.rs` serializes every start and stop under one transition lock, so a start under way when sleep arrives is stopped by it. Test `a_stop_during_a_start_leaves_nothing_running`.
+  - "Pair again" is shown: `ClipTx::close` remembers a `CLOSE_REFUSED` before replacing the close reason, so `was_refused()` survives. The first refusal is retried after 5 s without a message (the other side may still hold us as provisional for a moment); from the second on, `Status::refused_by` is set (shown as a notice), and the device is not dialled for 60 s. A new pairing, a forget or a real session clears it. Tests `a_device_forgotten_by_its_peer_is_told_to_pair_again`, `a_refusing_device_is_left_alone_for_a_while`.
+  - The last "Password not sent" text also stays in the menu and window as a notice until it no longer holds (passwords off here or on there).
 - **Not done / known:**
   - The macOS-only code (`power.rs` NSWorkspace part, `set_activation_policy`) has not been compiled locally. CI on macOS is its first compile.
   - Windows does not tighten the config folder's access list yet (Unix sets 0700/0600). Still open.
@@ -158,6 +165,7 @@
   - The menu is rebuilt on every status change.
   - Behaviour change: `clipd sync` without internet no longer fails after 30 s. It runs offline, so only devices on the same network can connect.
   - The same peer reconnecting while its old session is still believed live is turned away until that session ends. Before, it waited in iroh's queue for the same time.
+  - The Windows "Password not sent" notification only appears when the exe runs from `targetelease` (tauri-plugin-notification uses the bundle identifier as AppUserModelID, which needs a registered Start-menu shortcut). **2d.4 check:** the installer must register the AUMID / shortcut; verify the notification after installing. Until then the window/menu notice carries it.
 
 ## 2d.4 — v0.1 release
 
@@ -176,6 +184,7 @@
   - no Linux app yet;
   - unsigned builds.
 - Tick the open manual checks from 2a and 2b.
+- Check the Windows notification after a real install (AUMID / Start-menu shortcut registered by the installer, see 2d.3 "Not done").
 - Afterwards: an iroh Discord post, This Week in Rust, r/rust, and a grant application (Prototype Fund / NLnet when a call opens).
 
 ## Open decisions (owner)
