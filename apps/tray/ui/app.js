@@ -24,6 +24,9 @@ function tab(show) {
 
 // ---- status ----
 
+// The pairing state last reported by the engine (never set locally, so a
+// status event that was already on its way when a code was shown cannot hide
+// the new code).
 let lastPairing = "idle";
 
 function render(s) {
@@ -74,14 +77,18 @@ function render(s) {
     list.append(li);
   }
 
-  // Pairing outcome (for a code shown here; "Enter code" reports directly).
+  // A shown code stops working as soon as the engine leaves "waiting" for any
+  // reason: paired, failed, cancelled, replaced by "Enter code" (joining), or
+  // the engine restarted (idle). Hide it then. Outcome messages only for a
+  // code shown here; "Enter code" reports directly.
   if (s.pairing !== lastPairing) {
-    if (s.pairing === "paired" && lastPairing === "waiting") {
+    if (lastPairing === "waiting") {
       $("code-box").hidden = true;
-      say(`Paired with ${s.pairing_detail}.`);
-    } else if (s.pairing === "failed" && lastPairing === "waiting") {
-      $("code-box").hidden = true;
-      say(s.pairing_detail, true);
+      if (s.pairing === "paired") {
+        say(`Paired with ${s.pairing_detail}.`);
+      } else if (s.pairing === "failed") {
+        say(s.pairing_detail, true);
+      }
     }
     lastPairing = s.pairing;
   }
@@ -96,7 +103,6 @@ $("show-code").addEventListener("click", async () => {
     $("pin").textContent = `${c.pin.slice(0, 3)} ${c.pin.slice(3)}`;
     $("conn-code").textContent = c.code;
     $("code-box").hidden = false;
-    lastPairing = "waiting";
     say("Waiting for the other device (up to 5 minutes)...");
   } catch (e) {
     say(String(e), true);
