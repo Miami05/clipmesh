@@ -10,6 +10,11 @@
 //! starts it again. A second copy of the app only brings up the window of the
 //! first (`--quit` asks the first to quit); the engine's device lock still
 //! refuses `clipd sync` while the app runs.
+//!
+//! "Also sync passwords" asks for one confirmation before it turns on, shows
+//! whether the connected device has it on too, and a password held back
+//! because the other device does not accept passwords gives a short
+//! notification (at most one a minute).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -18,18 +23,23 @@ mod status;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_app::config;
 use core_app::engine::{self, EngineHandle, Options, Status};
 use core_app::pair::JoinTarget;
 use serde::Serialize;
-use status::{StatusDto, menu_text, state_label};
+use status::{
+    CONFIRM_TEXT, CONFIRM_TITLE, NOTICE_GAP, RateLimit, StatusDto, held_back_text, menu_text,
+    passwords_line, state_label,
+};
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_notification::NotificationExt;
 
 const TRAY: &str = "main";
 const GREEN: &[u8] = include_bytes!("../icons/tray-green.png");
@@ -51,6 +61,11 @@ struct AppState {
     halted: Mutex<bool>,
     /// Pause, kept across a restart of the engine (sleep and wake).
     paused: Mutex<bool>,
+    /// "Password not sent" notifications, at most one per [`NOTICE_GAP`]
+    /// (kept across engine restarts).
+    notices: Mutex<RateLimit>,
+    /// The "turn passwords on?" question is on screen (never two at once).
+    asking: Mutex<bool>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -117,15 +132,93 @@ fn stop_engine(app: &AppHandle, limit: Duration, halt: bool) {
     }
 }
 
-/// Keeps the tray and the window up to date with the engine's status.
+/// Keeps the tray and the window up to date with the engine's status, and
+/// tells the user when a copied password was held back.
 async fn forward_status(app: AppHandle, mut rx: tokio::sync::watch::Receiver<Status>) {
+    // Counted per engine run (a restarted engine counts from 0 again).
+    let mut held_back = rx.borrow().passwords_held_back;
     loop {
         let s = rx.borrow_and_update().clone();
         show_status(&app, &s);
+        if s.passwords_held_back != held_back {
+            held_back = s.passwords_held_back;
+            notify_held_back(&app, s.held_back_by.as_deref());
+        }
         if rx.changed().await.is_err() {
             break;
         }
     }
+}
+
+/// "Password not sent: <device> does not accept passwords", rate-limited.
+fn notify_held_back(app: &AppHandle, device: Option<&str>) {
+    let allowed = lock(&app.state::<AppState>().notices).allow(Instant::now());
+    if !allowed {
+        return;
+    }
+    let r = app
+        .notification()
+        .builder()
+        .title("clipmesh")
+        .body(held_back_text(device))
+        .show();
+    if let Err(e) = r {
+        eprintln!("cannot show a notification: {e}");
+    }
+}
+
+/// Turns "Also sync passwords" on (after one confirmation) or off (at once).
+/// Used by the menu and the window. Redraws either way, so a tick the menu
+/// set by itself goes back when the answer is no.
+fn request_passwords(app: &AppHandle, on: bool) {
+    let state = app.state::<AppState>();
+    if state.handle().is_err() {
+        refresh(app); // not running (e.g. "already running"): nothing to change
+        return;
+    }
+    if !on {
+        if let Ok(h) = state.handle()
+            && let Err(e) = h.set_passwords(false)
+        {
+            eprintln!("{e:#}");
+        }
+        refresh(app);
+        return;
+    }
+    // Until confirmed, the menu and the window keep showing "off".
+    refresh(app);
+    {
+        let mut asking = lock(&state.asking);
+        if *asking {
+            return;
+        }
+        *asking = true;
+    }
+    let app = app.clone();
+    app.dialog()
+        .message(CONFIRM_TEXT)
+        .title(CONFIRM_TITLE)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Turn on".to_owned(),
+            "Cancel".to_owned(),
+        ))
+        .show({
+            let app = app.clone();
+            move |yes| {
+                let state = app.state::<AppState>();
+                *lock(&state.asking) = false;
+                // Fetched again: the engine may have restarted meanwhile
+                // (sleep and wake).
+                if yes
+                    && let Ok(h) = state.handle()
+                    && let Err(e) = h.set_passwords(true)
+                {
+                    eprintln!("{e:#}");
+                }
+                refresh(&app);
+            }
+        });
 }
 
 /// Redraws from the current state (after a start error or a menu toggle).
@@ -200,6 +293,20 @@ fn build_menu(app: &AppHandle, s: &Status, headline: &str) -> tauri::Result<Menu
         s.passwords,
         None::<&str>,
     )?)?;
+    if let Some((line, warn)) = passwords_line(s) {
+        let line = if warn {
+            format!("\u{26a0} {line}")
+        } else {
+            line
+        };
+        menu.append(&MenuItem::with_id(
+            app,
+            "passwords-state",
+            menu_text(&line),
+            false,
+            None::<&str>,
+        )?)?;
+    }
     let autostart = app.autolaunch().is_enabled().unwrap_or(false);
     menu.append(&CheckMenuItem::with_id(
         app,
@@ -232,10 +339,8 @@ fn on_menu(app: &AppHandle, id: &str) {
             }
         }
         "passwords" => {
-            if let Ok(h) = state.handle()
-                && let Err(e) = h.set_passwords(!h.status().passwords)
-            {
-                eprintln!("{e:#}");
+            if let Ok(h) = state.handle() {
+                request_passwords(app, !h.status().passwords);
             }
         }
         "autostart" => {
@@ -316,6 +421,13 @@ async fn enter_code(
     Ok(peer.name)
 }
 
+/// The window's "Also sync passwords" switch (on asks first, see
+/// [`request_passwords`]).
+#[tauri::command]
+fn set_passwords(app: AppHandle, on: bool) {
+    request_passwords(&app, on);
+}
+
 #[tauri::command]
 fn cancel_pairing(state: tauri::State<'_, AppState>) {
     if let Ok(h) = state.handle() {
@@ -354,19 +466,24 @@ fn main() {
             MacosLauncher::LaunchAgent,
             Some(vec!["--autostart"]),
         ))
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             dir,
             engine: Mutex::new(None),
             start_error: Mutex::new(None),
             halted: Mutex::new(false),
             paused: Mutex::new(false),
+            notices: Mutex::new(RateLimit::new(NOTICE_GAP)),
+            asking: Mutex::new(false),
         })
         .invoke_handler(tauri::generate_handler![
             status,
             show_code,
             enter_code,
             cancel_pairing,
-            forget
+            forget,
+            set_passwords
         ])
         .setup(|app| {
             // Getting here means no other copy is running (the single-instance
