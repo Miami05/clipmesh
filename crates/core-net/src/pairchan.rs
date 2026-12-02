@@ -9,7 +9,8 @@
 //! 4. J sends its name
 //! 5. H stores J, then sends `saved` (or `failed`)
 //! 6. J stores H only after H's `saved`, then sends `saved` (or `failed`)
-//! 7. H closes; if J's `saved` never came, H takes its entry back
+//! 7. H closes (`CLOSE_OK`); if J's `saved` never came, H takes its entry back.
+//!    If H closes any other way (cancelled, quit), J takes its entry back too.
 //!
 //! One case is left, as in any two-party handshake: J stored, but its last
 //! `saved` was lost on the way. Then only J lists H, and their sync is refused
@@ -22,7 +23,9 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use core_crypto::pairing::{Pairing, from_hex, to_hex};
-use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
+use iroh::endpoint::{
+    ApplicationClose, Connection, ConnectionError, RecvStream, SendStream, VarInt,
+};
 use iroh::{EndpointAddr, EndpointId};
 use tokio::time::timeout;
 
@@ -176,12 +179,27 @@ async fn join_exchange(
         let _ = write(send, FAILED).await;
         return Err(e.context("could not save the pairing"));
     }
-    write(send, SAVED).await?;
+    if let Err(e) = write(send, SAVED).await {
+        // H is gone (cancelled, quit) and cannot have read it: H takes its
+        // entry back, so we do too.
+        store.undo(&paired);
+        return Err(e.context("the other device stopped pairing - try again"));
+    }
     let _ = send.finish();
     // Wait (bounded) until H has read it and closes, so our own close does not
-    // cut the frame off.
-    let _ = timeout(Duration::from_secs(5), conn.closed()).await;
-    Ok(paired)
+    // cut the frame off. H closes with CLOSE_OK only after it read our `saved`
+    // and kept its entry; any other close from H (cancelled, quit) means it
+    // took its entry back. Silence (a lost close) keeps ours: that is the
+    // documented "only J lists H" case, never the reverse.
+    match timeout(Duration::from_secs(5), conn.closed()).await {
+        Ok(ConnectionError::ApplicationClosed(ApplicationClose { error_code, .. }))
+            if error_code != VarInt::from_u32(CLOSE_OK) =>
+        {
+            store.undo(&paired);
+            bail!("the other device stopped pairing - try again");
+        }
+        _ => Ok(paired),
+    }
 }
 
 async fn host_exchange(
