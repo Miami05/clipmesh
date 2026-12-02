@@ -146,13 +146,17 @@ async fn check_clipboard() -> anyhow::Result<()> {
 /// Lists the paired devices and the clipmesh devices on this network. Looks for
 /// a few seconds without announcing itself, so it also works while sync runs.
 async fn devices() -> anyhow::Result<()> {
-    let list = config::Paired::load(&config::dir()?)?;
+    let dir = config::dir()?;
+    let list = config::Paired::load(&dir)?;
+    // Sync on this same computer announces this device: not a neighbour.
+    let me = config::device_key(&dir)?.public();
     eprintln!("looking for devices on this network (3 s)...");
     let node = Node::bind(false).await?;
     let seen = match node.nearby(false) {
         Ok(nearby) => {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            let seen = nearby.watch().borrow().clone();
+            let mut seen = nearby.watch().borrow().clone();
+            seen.remove(&me);
             drop(nearby);
             seen
         }

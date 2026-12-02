@@ -95,6 +95,8 @@ async fn track_devices(
     status: &watch::Sender<Status>,
 ) {
     let mut own = status.subscribe();
+    // False once discovery stopped (or never started): refresh on the timer only.
+    let mut discovery = nearby.has_changed().is_ok();
     loop {
         if let Ok(paired) = config::Paired::load(dir) {
             let seen = nearby.borrow_and_update().clone();
@@ -107,10 +109,7 @@ async fn track_devices(
         }
         own.borrow_and_update();
         tokio::select! {
-            r = nearby.changed() => if r.is_err() {
-                // Discovery stopped: keep refreshing on the timer only.
-                nearby = watch::channel(BTreeSet::new()).1;
-            },
+            r = nearby.changed(), if discovery => discovery = r.is_ok(),
             _ = own.changed() => {}
             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
         }
