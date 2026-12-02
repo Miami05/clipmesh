@@ -44,6 +44,8 @@ pub struct StatusDto {
     pub pairing: &'static str,
     /// Name of the paired device, or why pairing failed.
     pub pairing_detail: Option<String>,
+    /// Things the user should see until they are over (see [`notices`]).
+    pub notices: Vec<String>,
 }
 
 /// The words for a device state, as the menu and window show them.
@@ -105,6 +107,35 @@ pub fn held_back_text(device: Option<&str>) -> String {
     format!("Password not sent: {device} does not accept passwords")
 }
 
+/// "<device> does not know this device any more - pair again".
+pub fn refused_text(device: &str) -> String {
+    format!("{device} does not know this device any more - pair again")
+}
+
+/// What the app tells the user besides the status, most urgent first: a
+/// setting that could not be saved, a device that forgot this one, a
+/// password that was held back (also kept here because the OS notification
+/// can be missed or not shown).
+pub fn notices(s: &Status, save_error: Option<&str>, held_back: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(e) = save_error {
+        out.push(format!("Not saved: {e}"));
+    }
+    if let Some(device) = &s.refused_by {
+        out.push(refused_text(device));
+    }
+    if let Some(h) = held_back {
+        out.push(h.to_owned());
+    }
+    out
+}
+
+/// Whether a held-back notice still holds: passwords on here and the
+/// device not (yet) known to accept them.
+pub fn held_back_holds(s: &Status) -> bool {
+    s.passwords && s.peer_passwords != Some(true)
+}
+
 /// Lets a notification through at most once per `gap`.
 #[derive(Debug)]
 pub struct RateLimit {
@@ -131,7 +162,7 @@ impl RateLimit {
 }
 
 impl StatusDto {
-    pub fn new(s: &Status, start_error: Option<&str>) -> Self {
+    pub fn new(s: &Status, start_error: Option<&str>, notices: Vec<String>) -> Self {
         let (pairing, pairing_detail) = match &s.pairing {
             PairingState::Idle => ("idle", None),
             PairingState::Waiting => ("waiting", None),
@@ -160,6 +191,7 @@ impl StatusDto {
             headline: headline(s, start_error),
             pairing,
             pairing_detail,
+            notices,
         }
     }
 }
@@ -227,7 +259,7 @@ mod tests {
             },
         ];
         s.pairing = PairingState::Paired("Mac".into());
-        let dto = StatusDto::new(&s, None);
+        let dto = StatusDto::new(&s, None, Vec::new());
         assert!(dto.devices[0].paired);
         assert!(!dto.devices[1].paired);
         assert_eq!(dto.devices[1].state, "nearby, not paired");
@@ -242,7 +274,7 @@ mod tests {
         s.connected = Some("Mac".into());
         s.peer_passwords = Some(true);
         assert_eq!(passwords_line(&s), None);
-        let dto = StatusDto::new(&s, None);
+        let dto = StatusDto::new(&s, None, Vec::new());
         assert!(!dto.passwords && dto.passwords_line.is_none() && !dto.passwords_warn);
         // On on both.
         s.passwords = true;
@@ -252,7 +284,7 @@ mod tests {
         );
         // On here, off there: a warning naming the device.
         s.peer_passwords = Some(false);
-        let dto = StatusDto::new(&s, None);
+        let dto = StatusDto::new(&s, None, Vec::new());
         assert_eq!(
             dto.passwords_line.as_deref(),
             Some("Passwords: on here, off on Mac - turn it on there too")
@@ -280,6 +312,35 @@ mod tests {
         assert!(!limit.allow(t0 + NOTICE_GAP - Duration::from_millis(1)));
         assert!(limit.allow(t0 + NOTICE_GAP));
         assert!(!limit.allow(t0 + NOTICE_GAP + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn notices_say_what_went_wrong_most_urgent_first() {
+        let mut s = running();
+        assert!(notices(&s, None, None).is_empty());
+        s.refused_by = Some("Mac".into());
+        let held = held_back_text(Some("Mac"));
+        let n = notices(
+            &s,
+            Some("passwords are off now, but the setting could not be saved"),
+            Some(&held),
+        );
+        assert_eq!(n.len(), 3);
+        assert!(n[0].starts_with("Not saved: passwords are off now"));
+        assert_eq!(n[1], "Mac does not know this device any more - pair again");
+        assert_eq!(n[2], "Password not sent: Mac does not accept passwords");
+        let dto = StatusDto::new(&s, None, n.clone());
+        assert_eq!(dto.notices, n);
+        // A held-back notice ends once passwords are off here or on there.
+        s.passwords = true;
+        s.peer_passwords = Some(false);
+        assert!(held_back_holds(&s));
+        s.peer_passwords = None;
+        assert!(held_back_holds(&s), "nobody connected: still not sent");
+        s.peer_passwords = Some(true);
+        assert!(!held_back_holds(&s));
+        s.passwords = false;
+        assert!(!held_back_holds(&s));
     }
 
     #[test]
