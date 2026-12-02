@@ -130,7 +130,14 @@ impl PairStore for FileStore {
             list.add(peer.id, &peer.name);
             (old, true)
         })?;
-        open.entry(peer.id).or_insert((before, 0)).1 += 1;
+        let entry = open.entry(peer.id).or_insert((before.clone(), 0));
+        if before.is_none() {
+            // Not in the list at this save (new, or forgotten since an earlier
+            // open save): taking it all back must leave it out, not restore an
+            // entry from before a forget.
+            entry.0 = None;
+        }
+        entry.1 += 1;
         self.provisional.add(peer.id);
         Ok(())
     }
@@ -498,6 +505,22 @@ mod tests {
         config::Paired::update(&dir, |l| ((), l.remove("Phone") > 0)).unwrap();
         s.undo(&fresh);
         assert!(config::Paired::load(&dir).unwrap().devices.is_empty());
+        // Forgotten between two attempts of the same device: once both are
+        // taken back, it stays forgotten (the second save re-added it).
+        config::Paired::update(&dir, |l| {
+            l.add(id(5), "Old Mac");
+            ((), true)
+        })
+        .unwrap();
+        s.save(&peer).unwrap();
+        config::Paired::update(&dir, |l| ((), l.remove(&id(5).to_string()) > 0)).unwrap();
+        s.save(&peer).unwrap();
+        s.undo(&peer);
+        s.undo(&peer);
+        assert!(
+            !config::Paired::load(&dir).unwrap().contains(&id(5)),
+            "a device forgotten between two attempts must stay forgotten"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
