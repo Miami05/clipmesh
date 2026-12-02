@@ -2,11 +2,13 @@
 
 pub mod clipchan;
 pub mod frame;
+pub mod nearby;
 pub mod node;
 pub mod pairchan;
 
 pub use clipchan::{CLIP_ALPN, Clip, ClipLink, ClipRx, ClipTx, MAX_CLIP};
 
+pub use nearby::Nearby;
 pub use node::{ALPN, LineReceiver, LineSender, Node, Pending};
 pub use pairchan::{PAIR_ALPN, Paired};
 

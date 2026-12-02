@@ -31,6 +31,9 @@ const MAX_FAILED: u32 = 5;
 /// Devices the joiner tries at most: each costs one guess of its code, so a fake
 /// device on the network announcing many identities gets only a few guesses.
 const MAX_DEVICES: usize = 3;
+/// After a "wrong code" answer, how long the joiner still looks for another
+/// device (that answer may have come from a fake one).
+const WRONG_CODE_GRACE: Duration = Duration::from_secs(3);
 
 async fn start_node() -> anyhow::Result<(Node, std::path::PathBuf, config::Lock)> {
     let dir = config::dir()?;
@@ -43,9 +46,10 @@ async fn start_node() -> anyhow::Result<(Node, std::path::PathBuf, config::Lock)
 }
 
 fn remember(dir: &std::path::Path, peer: &Paired) -> anyhow::Result<()> {
-    let mut list = config::Paired::load(dir)?;
-    list.add(peer.id, &peer.name);
-    list.save(dir)?;
+    config::Paired::update(dir, |list| {
+        list.add(peer.id, &peer.name);
+        ((), true)
+    })?;
     writeln!(
         std::io::stdout(),
         "paired with {} - now run  clipd sync  on both devices",
@@ -137,14 +141,24 @@ async fn search_and_join(
     eprintln!("looking for the other device on this network...");
     let me = node.endpoint_id();
     let mut tried = HashSet::new();
-    let deadline = tokio::time::Instant::now() + SEARCH_WINDOW;
+    let mut deadline = tokio::time::Instant::now() + SEARCH_WINDOW;
+    // A "wrong code" answer is not final: anyone on the network can send a
+    // beacon and answer that, which would end the search before the real device
+    // is reached. Keep looking a little longer (still at most MAX_DEVICES
+    // guesses), then report it.
+    let mut wrong_code: Option<anyhow::Error> = None;
     let mut buf = [0u8; 256];
     loop {
         let n = match tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await {
-            Err(_) => bail!(
-                "no waiting device found on this network - make sure  clipd pair  runs on the \
-                 other device, or use  clipd pair <connection-code> {pin}"
-            ),
+            Err(_) => {
+                if let Some(e) = wrong_code {
+                    return Err(e);
+                }
+                bail!(
+                    "no waiting device found on this network - make sure  clipd pair  runs on the \
+                     other device, or use  clipd pair <connection-code> {pin}"
+                )
+            }
             Ok(Err(_)) => continue,
             Ok(Ok((n, _))) => n,
         };
@@ -157,13 +171,19 @@ async fn search_and_join(
         eprintln!("found a device, checking the code...");
         match node.pair_join(id, pin, name).await {
             Ok(peer) => return Ok(peer),
-            // A wrong code is final: do not burn guesses on other devices.
-            Err(e) if format!("{e:#}").contains("wrong pairing code") => return Err(e),
             Err(e) => {
                 eprintln!(
                     "could not pair with that device: {}",
                     core_app::printable(&format!("{e:#}"))
                 );
+                if format!("{e:#}").contains("wrong pairing code") {
+                    deadline = deadline.min(tokio::time::Instant::now() + WRONG_CODE_GRACE);
+                    if tried.len() >= MAX_DEVICES {
+                        return Err(e);
+                    }
+                    wrong_code = Some(e);
+                    continue;
+                }
                 if tried.len() >= MAX_DEVICES {
                     bail!(
                         "tried {MAX_DEVICES} devices without success - run  clipd pair  again on the other device"
