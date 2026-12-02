@@ -72,6 +72,8 @@
 - `unpaired_neighbour_shows_as_nearby_unpaired`;
 - `relay_still_connects_without_mdns` (local discovery disabled).
 
+**As built (2026-12-02):** `core_net::Node::nearby(announce)` = iroh-mdns-address-lookup 0.6 with service `clipmesh` → `watch<BTreeSet<EndpointId>>`. **No names announced** (iroh user data would also go to the public n0 lookup) → unpaired devices show as `device 1a2b3c`. Engine: `Status { connected, connected_id, devices: Vec<DeviceStatus> }` kept fresh by `track_devices` (nearby change / connect / 3 s). `clipd devices` = 3 s look without announcing (works while sync runs); `clipd sync` prints `devices: ...` on every change. Discovery failure is not fatal. Test `two_devices_see_each_other...` is `#[ignore]` (needs multicast; passes locally in 3 s). The UDP pairing beacon stays as is (pairing via the engine = 2d.3).
+
 ## 2d.3 — The tray app (`apps/tray`, Tauri 2)
 
 **Steps:**
