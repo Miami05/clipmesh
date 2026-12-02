@@ -121,6 +121,15 @@
   - **Sleep:** stops the engine with `shutdown(2 s)`, and waking starts it again (Pause is kept across this). Windows uses `PowerRegisterSuspendResumeNotification`; macOS uses the NSWorkspace WillSleep/DidWake notifications.
   - **Plugins:** single-instance (a second copy shows the window; `--quit` asks the running one to quit gracefully) and autostart.
   - **Engine refused at start** (e.g. `clipd sync` runs): the menu says why, and the app retries every 15 s.
+- **"Also sync passwords" (owner requirement, 2026-12-02).**
+  - Still a per-device setting, saved in `settings.txt`, and a password moves only when it is on on both sides (the 2e rule, unchanged).
+  - Peer state: `ClipLink::peer_passwords() -> Option<bool>` reads the peer's live announcement. The engine keeps `Status::peer_passwords` in step with it (looked at every 100 ms, written only on a change) and copies it onto the connected device's `DeviceStatus::peer_passwords`. It is `None` while nobody is connected; it is cleared in all three places where `connected` is cleared.
+  - Held back: `core_clip::sync::run_sync_events` reports `SyncEvent::PasswordHeldBack` only when this side has passwords on and the peer said no. The engine counts these in `Status::passwords_held_back`, with the device in `held_back_by`. The CLI message is unchanged.
+  - Tray: below the checkbox, the menu and the window show "Passwords: syncing with <device>" (both on), the warning "Passwords: on here, off on <device> - turn it on there too", or "Passwords: on here, no device connected". With the setting off, only the unticked checkbox shows. The window has its own switch (command `set_passwords`).
+  - A held-back password gives an OS notification, "Password not sent: <device> does not accept passwords" (`tauri-plugin-notification`), at most one a minute. The limit is kept in the app state, so a sleep/wake restart does not reset it.
+  - Turning it on (menu or window) first asks one native question (`tauri-plugin-dialog`, "Turn on" / "Cancel"). It explains that copied passwords go to paired devices that also have it on, and are cleared there after 30 s. Only one question shows at a time. Cancel leaves it off; the menu and window are redrawn so a tick set by the click goes back. Turning it off needs no question.
+  - Tests: `peer_password_setting_shows_live_on_both_sides` (engine; unknown before connect and after the peer stops, off/on toggled live on either side, held-back counted once while B's clipboard stays untouched), `held_back_password_is_reported_only_when_the_peer_refuses` (core-clip), and the tray's `password_line_follows_both_sides` and `held_back_notice_names_the_device_and_is_rate_limited`.
+  - Local check (Windows, scratch config): the window shows the switch. Cancel keeps it off; Turn on shows "on here, no device connected"; off saves `passwords=off` with no question; `--quit` ends the app. Not seen locally: the notification and the "syncing"/warning lines with a real second device, and the macOS dialog/notification.
 - **CI.** The tray is a workspace member, so there is one `Cargo.lock`, `-p` works, and the local gates cover it. The ubuntu leg passes `--exclude clipmesh-tray`, because Tauri needs webkit2gtk and the Linux app is Phase 8. Windows and macOS build and test it. `cargo test` now runs with `--locked`.
 - **Tests:**
   - `core-net/tests/pairing.rs`: both store, a host cancelled before the joiner confirmed keeps nothing, wrong code stores nothing, a joiner that cannot store makes the host take it back, a host that cannot store means the joiner stores nothing, no guess left means no answer.
@@ -146,7 +155,6 @@
   - The macOS-only code (`power.rs` NSWorkspace part, `set_activation_policy`) has not been compiled locally. CI on macOS is its first compile.
   - Windows does not tighten the config folder's access list yet (Unix sets 0700/0600). Still open.
   - There is no setting to turn off announcing on the local network (from 2d.2). Still open.
-  - The app has no "are you sure" prompt when Also sync passwords is switched on.
   - The menu is rebuilt on every status change.
   - Behaviour change: `clipd sync` without internet no longer fails after 30 s. It runs offline, so only devices on the same network can connect.
   - The same peer reconnecting while its old session is still believed live is turned away until that session ends. Before, it waited in iroh's queue for the same time.

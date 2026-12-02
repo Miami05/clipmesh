@@ -33,6 +33,14 @@ function render(s) {
   $("headline").textContent = s.headline;
   $("dot").classList.toggle("on", !!s.connected);
 
+  // Always the engine's value: switching on waits for the confirmation, and a
+  // "Cancel" leaves it off.
+  $("passwords").checked = !!s.passwords;
+  const pwLine = $("passwords-line");
+  pwLine.hidden = !s.passwords_line;
+  pwLine.textContent = s.passwords_line || "";
+  pwLine.classList.toggle("warn", !!s.passwords_warn);
+
   const list = $("devices");
   list.replaceChildren();
   if (s.devices.length === 0) {
@@ -93,6 +101,19 @@ function render(s) {
     lastPairing = s.pairing;
   }
 }
+
+// ---- passwords ----
+
+$("passwords").addEventListener("change", async (e) => {
+  const on = e.target.checked;
+  // Shown as before until the engine says otherwise (status event).
+  e.target.checked = !on;
+  try {
+    await invoke("set_passwords", { on });
+  } catch (err) {
+    say(String(err), true);
+  }
+});
 
 // ---- show a code ----
 
