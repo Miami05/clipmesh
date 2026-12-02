@@ -10,6 +10,8 @@ const LIMIT: Duration = Duration::from_secs(20);
 struct Store {
     saved: Mutex<Vec<String>>,
     undone: Mutex<Vec<String>>,
+    /// Saves marked final (`keep`): the other side confirmed.
+    finals: Mutex<Vec<String>>,
     fail: bool,
 }
 
@@ -23,6 +25,9 @@ impl PairStore for Store {
     }
     fn undo(&self, peer: &Paired) {
         self.undone.lock().unwrap().push(peer.name.clone());
+    }
+    fn keep(&self, peer: &Paired) {
+        self.finals.lock().unwrap().push(peer.name.clone());
     }
 }
 
@@ -110,6 +115,9 @@ async fn same_code_pairs_swaps_names_and_both_store() -> anyhow::Result<()> {
     assert_eq!(o.guesses, 1);
     assert_eq!(host_store.kept(), ["MacBook"]);
     assert_eq!(join_store.kept(), ["Windows PC"]);
+    // Both marked their save final only at the end (provisional until then).
+    assert_eq!(*host_store.finals.lock().unwrap(), ["MacBook"]);
+    assert_eq!(*join_store.finals.lock().unwrap(), ["Windows PC"]);
     Ok(())
 }
 
@@ -139,6 +147,7 @@ async fn joiner_that_cannot_store_makes_the_host_take_it_back() -> anyhow::Resul
         host_store.kept().is_empty(),
         "host keeps nothing the joiner did not confirm"
     );
+    assert!(host_store.finals.lock().unwrap().is_empty());
     Ok(())
 }
 
@@ -167,6 +176,9 @@ impl PairStore for SlowStore {
     }
     fn undo(&self, peer: &Paired) {
         self.0.undo(peer)
+    }
+    fn keep(&self, peer: &Paired) {
+        self.0.keep(peer)
     }
 }
 
@@ -205,6 +217,8 @@ async fn host_cancelled_before_the_joiner_confirmed_keeps_nothing() -> anyhow::R
         host_store.kept().is_empty(),
         "a cancelled host must take back what the joiner never confirmed"
     );
+    assert!(host_store.finals.lock().unwrap().is_empty());
+    assert!(join_store.0.finals.lock().unwrap().is_empty());
     // The joiner reports failure and does not keep the host either (Fable, 2d.3).
     assert!(joined.is_err(), "the joiner must not report success");
     assert_eq!(join_store.0.saved.lock().unwrap().len(), 1);
