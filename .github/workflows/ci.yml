@@ -5,12 +5,23 @@ on:
     branches: [main]
   pull_request:
 
+# The tray app (apps/tray, Tauri 2) is a workspace member, so one Cargo.lock
+# covers it and the gates below check it on Windows and macOS - its targets.
+# On Linux, Tauri needs webkit2gtk and friends, and the Linux app is Phase 8:
+# the ubuntu leg leaves the tray out (--exclude) and checks everything else,
+# so the CLI keeps compiling there without system packages.
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        include:
+          - os: windows-latest
+            skip: ""
+          - os: macos-latest
+            skip: ""
+          - os: ubuntu-latest
+            skip: "--exclude clipmesh-tray"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -19,5 +30,5 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --workspace ${{ matrix.skip }} --all-targets -- -D warnings
+      - run: cargo test --locked --workspace ${{ matrix.skip }}
