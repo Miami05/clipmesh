@@ -138,6 +138,12 @@ pub struct Options {
     pub host_window: Duration,
     /// How often the clipboard is checked.
     pub poll: Duration,
+    /// Start paused (the app keeps Pause across a restart: sleep and wake).
+    pub paused: bool,
+    /// Start with passwords off whatever the settings file says: the user's
+    /// live choice, kept by the app across a restart, also when turning them
+    /// off could not be saved. Turning them on later still saves as usual.
+    pub passwords_off: bool,
 }
 
 impl Options {
@@ -152,6 +158,8 @@ impl Options {
             beacon: Some(pair::BEACON_PORT),
             host_window: pair::HOST_WINDOW,
             poll: DEFAULT_POLL,
+            paused: false,
+            passwords_off: false,
         }
     }
 
@@ -214,8 +222,9 @@ struct Shared {
     status: watch::Sender<Status>,
     /// Bumped whenever the paired list changes (pairing, forget).
     paired_rev: watch::Sender<u64>,
-    /// Pairings not confirmed by the other side yet: never trusted for sync.
-    provisional: pair::Provisional,
+    /// Where every pairing of this engine is stored (one store, so a late
+    /// rollback of a cancelled attempt cannot undo a newer one).
+    store: Arc<pair::FileStore>,
 }
 
 struct Inner {
@@ -253,26 +262,37 @@ where
     F: FnOnce() -> anyhow::Result<C> + Send + 'static,
 {
     let lock = config::lock(&dir)?;
-    let passwords = match opts.passwords {
-        Some(on) => on,
-        None => config::Settings::load(&dir)?.passwords,
-    };
-    let (ctl, _) = watch::channel(Control {
+    // Pairings a crashed run left unconfirmed: never trusted, dropped now
+    // (only the engine holding the lock has pairings in flight).
+    if let Err(e) = pair::FileStore::drop_stale(&dir) {
+        eprintln!("{e:#}");
+    }
+    let passwords = !opts.passwords_off
+        && match opts.passwords {
+            Some(on) => on,
+            None => config::Settings::load(&dir)?.passwords,
+        };
+    // Pause and passwords hold from the first moment, before the engine runs.
+    let mut control = Control {
         passwords,
         ..Control::default()
-    });
+    };
+    control.set_paused(opts.paused);
+    let (ctl, _) = watch::channel(control);
     let (status, status_rx) = watch::channel(Status {
         passwords,
+        paused: opts.paused,
         ..Status::default()
     });
     let (paired_rev, _) = watch::channel(0);
+    let store = Arc::new(pair::FileStore::new(&dir));
     let shared = Arc::new(Shared {
         dir,
         opts,
         ctl,
         status,
+        store,
         paired_rev,
-        provisional: pair::Provisional::default(),
     });
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
     let (stop, stop_rx) = watch::channel(false);
@@ -369,7 +389,8 @@ impl EngineHandle {
                     e.context(if on {
                         "passwords stay off: the setting could not be saved"
                     } else {
-                        "passwords are off now, but the setting could not be saved                          (the next start may turn them on again)"
+                        "passwords are off now, but the setting could not be saved \
+                         (the next start may turn them on again)"
                     })
                 })?;
         }
@@ -562,7 +583,7 @@ async fn run<C: EngineClipboard, F: FnOnce() -> anyhow::Result<C>>(
         clip.wipe_secret();
     }
     shared.status.send_modify(clear_connected);
-    pairing.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(1), pairing.cancel()).await;
     acceptor.abort();
     drop(nearby);
     let _ = tokio::time::timeout(Duration::from_secs(3), node.close()).await;
@@ -640,9 +661,14 @@ struct Pairing {
 }
 
 impl Pairing {
-    fn cancel(&mut self) {
+    /// Stops the pairing in progress and waits until it has ended, so its own
+    /// rollback is done before a new pairing starts. (Host attempts it ran
+    /// may still end a moment later: the shared [`pair::FileStore`] keeps
+    /// their late rollback from touching a newer pairing.)
+    async fn cancel(&mut self) {
         if let Some(t) = self.task.take() {
             t.abort();
+            let _ = t.await;
         }
     }
 }
@@ -655,7 +681,6 @@ async fn commands(
     host_inbox: &HostInbox,
     pairing: &mut Pairing,
 ) {
-    let dir = &shared.dir;
     let opts = &shared.opts;
     while let Some(cmd) = cmds.recv().await {
         match cmd {
@@ -664,14 +689,14 @@ async fn commands(
             }
             Cmd::AddAddr(addr) => node.add_addr(addr),
             Cmd::CancelPairing => {
-                pairing.cancel();
+                pairing.cancel().await;
                 *host_inbox.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 shared
                     .status
                     .send_if_modified(|s| set_pairing(s, PairingState::Idle));
             }
             Cmd::Host(reply) => {
-                pairing.cancel();
+                pairing.cancel().await;
                 let pin = match new_pin() {
                     Ok(p) => p,
                     Err(e) => {
@@ -695,12 +720,11 @@ async fn commands(
                     .map(|port| tokio::spawn(pair::announce(node.endpoint_id(), port)));
                 let task = pair::host(
                     node.clone(),
-                    dir.clone(),
+                    shared.store.clone(),
                     opts.name.clone(),
                     pin,
                     inbox,
                     opts.host_window,
-                    shared.provisional.clone(),
                 );
                 let (shared, host_inbox) = (shared.clone(), host_inbox.clone());
                 pairing.task = Some(tokio::spawn(async move {
@@ -717,7 +741,7 @@ async fn commands(
                 }));
             }
             Cmd::Join(target, pin, reply) => {
-                pairing.cancel();
+                pairing.cancel().await;
                 *host_inbox.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 shared
                     .status
@@ -726,12 +750,11 @@ async fn commands(
                 pairing.task = Some(tokio::spawn(async move {
                     let r = pair::join(
                         &node,
-                        &shared.dir,
+                        &shared.store,
                         &shared.opts.name,
                         target,
                         &pin,
                         shared.opts.beacon,
-                        shared.provisional.clone(),
                     )
                     .await;
                     finish_pairing(&shared, &r);
@@ -871,8 +894,8 @@ pub const REFUSED_BACKOFF: Duration = Duration::from_secs(60);
 
 /// Trusted for sync: paired, and not a pairing still waiting for the other
 /// side's confirmation.
-fn trusted(paired: &config::Paired, provisional: &pair::Provisional, id: &EndpointId) -> bool {
-    paired.contains(id) && !provisional.contains(id)
+fn trusted(paired: &config::Paired, id: &EndpointId) -> bool {
+    paired.trusts(id)
 }
 
 /// Paired devices that refused us as unknown: how often in a row, and until
@@ -923,7 +946,6 @@ async fn serve<C: EngineClipboard>(
 ) -> anyhow::Result<()> {
     let dir = &shared.dir;
     let status = &shared.status;
-    let provisional = &shared.provisional;
     let opts = SyncOptions {
         poll: shared.opts.poll,
         ..SyncOptions::default()
@@ -953,7 +975,7 @@ async fn serve<C: EngineClipboard>(
             .iter()
             .map(|d| d.id)
             .filter(|id| me.as_bytes() < id.as_bytes())
-            .filter(|id| trusted(&paired, provisional, id))
+            .filter(|id| trusted(&paired, id))
             .filter(|id| refused.may_dial(id, now))
             .collect();
         let retry_at = refused.next_end(now);
@@ -967,12 +989,21 @@ async fn serve<C: EngineClipboard>(
                     conn = incoming.recv() => {
                         let Some(conn) = conn else { return Ok(()) };
                         let fresh = config::Paired::load(dir)?;
-                        match conn.clip_channel_from(|id| trusted(&fresh, provisional, id)).await {
+                        match conn.clip_channel_from(|id| trusted(&fresh, id)).await {
                             Ok(ch) => break ch,
                             Err(e) => eprintln!("{}", printable(&format!("{e:#}"))),
                         }
                     }
-                    ch = &mut dialing => break ch,
+                    dialed = &mut dialing => match dialed {
+                        Dialed::Channel(tx, rx) => break (tx, rx),
+                        // Refused while the dial was being set up: counted
+                        // like a refusal during a session.
+                        Dialed::Refused(id) => {
+                            let peer = printable(&paired.name(&id));
+                            note_refusal(&mut refused, status, &peer, id);
+                            continue 'rounds;
+                        }
+                    },
                     // Paired list changed (a new device to dial): start over.
                     _ = paired_rev.changed() => continue 'rounds,
                     // A device that refused us may be dialled again.
@@ -986,7 +1017,7 @@ async fn serve<C: EngineClipboard>(
         // Check again right before syncing: the device may have been forgotten
         // while we were dialling it.
         let now = config::Paired::load(dir)?;
-        if !trusted(&now, provisional, &peer_id) {
+        if !trusted(&now, &peer_id) {
             tx.close();
             continue;
         }
@@ -1014,12 +1045,7 @@ async fn serve<C: EngineClipboard>(
         clip.wipe_secret();
         status.send_modify(clear_connected);
         if link.was_refused() {
-            // It forgot us: say so (also in the status, for the app), and do
-            // not dial it again and again.
-            if refused.note(peer_id, tokio::time::Instant::now()) {
-                eprintln!("{peer} does not know this device any more - pair again");
-                status.send_modify(|s| s.refused_by = Some(peer.clone()));
-            }
+            note_refusal(&mut refused, status, &peer, peer_id);
         } else {
             if link.answered() {
                 // A real session: a refusal from before is over.
@@ -1112,7 +1138,23 @@ async fn forgotten(dir: &Path, id: EndpointId) {
 /// Tries the devices this one should dial until one answers, starting with a
 /// different device each round so one that keeps hanging up cannot starve the
 /// others. Never returns if there is nobody to dial (the other side dials us).
-async fn dial_any(node: &Node, dial: &[EndpointId], round: usize) -> (ClipTx, ClipRx) {
+/// How a dial ended.
+enum Dialed {
+    Channel(ClipTx, ClipRx),
+    /// This device refused us as not paired before the channel was set up.
+    Refused(EndpointId),
+}
+
+/// It forgot us: say so (also in the status, for the app), and do not dial it
+/// again and again (see [`Refused`]).
+fn note_refusal(refused: &mut Refused, status: &watch::Sender<Status>, peer: &str, id: EndpointId) {
+    if refused.note(id, tokio::time::Instant::now()) {
+        eprintln!("{peer} does not know this device any more - pair again");
+        status.send_modify(|s| s.refused_by = Some(peer.to_owned()));
+    }
+}
+
+async fn dial_any(node: &Node, dial: &[EndpointId], round: usize) -> Dialed {
     if dial.is_empty() {
         return std::future::pending().await;
     }
@@ -1121,8 +1163,10 @@ async fn dial_any(node: &Node, dial: &[EndpointId], round: usize) -> (ClipTx, Cl
         for _ in 0..dial.len() {
             let id = dial[next];
             next = (next + 1) % dial.len();
-            if let Ok(ch) = node.connect_clip(id).await {
-                return ch;
+            match node.connect_clip(id).await {
+                Ok((tx, rx)) => return Dialed::Channel(tx, rx),
+                Err(e) if core_net::is_refusal(&e) => return Dialed::Refused(id),
+                Err(_) => {}
             }
         }
         tokio::time::sleep(REDIAL).await;

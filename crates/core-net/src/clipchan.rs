@@ -96,6 +96,25 @@ fn closed_as_refused(conn: &Connection) -> bool {
     )
 }
 
+/// A dial was refused because the other device does not know us any more
+/// (it forgot this device): the two must pair again. See [`is_refusal`].
+#[derive(Debug)]
+pub struct RefusedByPeer;
+
+impl std::fmt::Display for RefusedByPeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the other device refused us as not paired")
+    }
+}
+
+impl std::error::Error for RefusedByPeer {}
+
+/// True if `e` (from [`Node::connect_clip`]) says the other device refused us
+/// as not paired, as opposed to being unreachable or busy.
+pub fn is_refusal(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<RefusedByPeer>().is_some()
+}
+
 /// Receiving half of a clip channel.
 pub struct ClipRx {
     recv: RecvStream,
@@ -115,11 +134,20 @@ impl Node {
                 .connect(addr, CLIP_ALPN)
                 .await
                 .context("could not connect to peer")?;
-            let (mut send, recv) = conn.open_bi().await.context("could not open stream")?;
-            send.write_all(&frame::encode(HELLO)?)
-                .await
-                .context("could not greet peer")?;
-            anyhow::Ok(halves(conn, send, recv))
+            let greet = async {
+                let (mut send, recv) = conn.open_bi().await.context("could not open stream")?;
+                send.write_all(&frame::encode(HELLO)?)
+                    .await
+                    .context("could not greet peer")?;
+                anyhow::Ok((send, recv))
+            };
+            match greet.await {
+                Ok((send, recv)) => Ok(halves(conn, send, recv)),
+                // Refused while we were still greeting: say so, so the caller
+                // counts it like a refusal during the session.
+                Err(_) if closed_as_refused(&conn) => Err(anyhow::Error::new(RefusedByPeer)),
+                Err(e) => Err(e),
+            }
         })
         .await
         .map_err(|_| anyhow!("connecting timed out after {HANDSHAKE_TIMEOUT:?}"))?
