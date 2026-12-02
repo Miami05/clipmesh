@@ -2,7 +2,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use core_clip::sync::{Control, SyncOptions, run_sync, run_sync_live, run_sync_with};
+use core_clip::sync::{
+    Control, SyncEvent, SyncOptions, run_sync, run_sync_events, run_sync_live, run_sync_with,
+};
 use core_clip::{Clipboard, MemClipboard};
 use core_net::Node;
 
@@ -474,5 +476,63 @@ async fn toggling_passwords_on_reaches_the_peer() -> anyhow::Result<()> {
         t.abort();
     }
     node_a.close().await;
+    Ok(())
+}
+
+/// A password held back because the peer said "no passwords" is reported (the
+/// tray notifies); a password skipped because passwords are off here is not.
+#[tokio::test]
+async fn held_back_password_is_reported_only_when_the_peer_refuses() -> anyhow::Result<()> {
+    for a_on in [true, false] {
+        let clip_a = MemClipboard::default();
+        let clip_b = MemClipboard::default();
+        let opts = SyncOptions {
+            poll: Duration::from_millis(50),
+            passwords: false,
+            secret_ttl: Duration::from_secs(30),
+        };
+        let a_ctl = Control {
+            passwords: a_on,
+            ..Control::default()
+        };
+        let (_a_keep, a_rx) = tokio::sync::watch::channel(a_ctl);
+        let (_b_keep, b_rx) = tokio::sync::watch::channel(Control::default());
+        let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let node_b = Node::bind(false).await?;
+        let node_a = Node::bind(false).await?;
+        let addr = node_b.addr();
+        let cb = clip_b.clone();
+        let b_task = tokio::spawn(async move {
+            let pending = node_b.accept().await.expect("endpoint is open");
+            let (tx, rx) = pending.clip_channel().await?;
+            run_sync_live(cb, tx, rx, opts, b_rx).await
+        });
+        let (tx, rx) = node_a.connect_clip(addr).await?;
+        let a_task = tokio::spawn(run_sync_events(
+            clip_a.clone(),
+            tx,
+            rx,
+            opts,
+            a_rx,
+            Some(events_tx),
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        clip_a.set_sensitive(true);
+        clip_a.clone().set_text("hunter2")?;
+        let got = tokio::time::timeout(Duration::from_millis(1500), events.recv()).await;
+        if a_on {
+            assert_eq!(got.ok().flatten(), Some(SyncEvent::PasswordHeldBack));
+            // Once per copy, not on every tick.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(events.try_recv().is_err(), "reported once");
+        } else {
+            assert!(got.is_err(), "off here: a plain skip, nothing to report");
+        }
+        assert_eq!(clip_b.clone().get_text()?, None);
+        a_task.abort();
+        b_task.abort();
+        node_a.close().await;
+    }
     Ok(())
 }

@@ -170,7 +170,7 @@ async fn devices() -> anyhow::Result<()> {
     if list.devices.is_empty() {
         writeln!(out, "no paired devices - run  clipd pair")?;
     }
-    for d in engine::device_states(&list, None, &seen) {
+    for d in engine::device_states(&list, None, None, &seen) {
         let state = match d.state {
             engine::DeviceState::Connected => "connected",
             engine::DeviceState::Nearby => "nearby",

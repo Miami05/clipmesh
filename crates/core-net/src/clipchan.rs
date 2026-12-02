@@ -66,6 +66,16 @@ impl ClipLink {
         self.peer_accepts.load(Ordering::SeqCst) != PEER_UNKNOWN
     }
 
+    /// What the other device said about passwords: `None` until it answered,
+    /// then whether it accepts them (follows its live announcements).
+    pub fn peer_passwords(&self) -> Option<bool> {
+        match self.peer_accepts.load(Ordering::SeqCst) {
+            PEER_YES => Some(true),
+            PEER_NO => Some(false),
+            _ => None,
+        }
+    }
+
     /// True if the other device closed the connection because we are not paired.
     pub fn was_refused(&self) -> bool {
         matches!(
