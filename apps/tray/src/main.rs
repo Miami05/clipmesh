@@ -1,0 +1,413 @@
+//! clipmesh tray / menu-bar app: keeps the clipboard in sync with no Terminal.
+//!
+//! The engine (`core_app::engine`) does the work; this app shows its status
+//! in the tray (green = syncing, grey = nobody), offers the menu (devices,
+//! Pause, Also sync passwords, Start at login, Pair a new device..., Quit) and
+//! a small window for pairing and forgetting devices.
+//!
+//! Quit, logout/shutdown (`RunEvent::Exit`) and sleep stop the engine with
+//! `EngineHandle::shutdown`, which clears a received password first. Waking
+//! starts it again. A second copy of the app only brings up the window of the
+//! first (`--quit` asks the first to quit); the engine's device lock still
+//! refuses `clipd sync` while the app runs.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod power;
+mod status;
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use core_app::config;
+use core_app::engine::{self, EngineHandle, Options, Status};
+use core_app::pair::JoinTarget;
+use serde::Serialize;
+use status::{StatusDto, menu_text, state_label};
+use tauri::image::Image;
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+
+const TRAY: &str = "main";
+const GREEN: &[u8] = include_bytes!("../icons/tray-green.png");
+const GREY: &[u8] = include_bytes!("../icons/tray-grey.png");
+/// How long Quit/logout waits for the engine (clipboard wipe + clean close).
+const STOP_LIMIT: Duration = Duration::from_secs(5);
+/// Sleep gives an app only a moment.
+const SLEEP_LIMIT: Duration = Duration::from_secs(2);
+/// Pause between start attempts while another clipmesh holds the device.
+const RETRY: Duration = Duration::from_secs(15);
+
+/// The app's state: the running engine, if any.
+struct AppState {
+    dir: PathBuf,
+    engine: Mutex<Option<EngineHandle>>,
+    /// Why the engine is not running (e.g. "already running").
+    start_error: Mutex<Option<String>>,
+    /// Asleep or quitting: do not start the engine again.
+    halted: Mutex<bool>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl AppState {
+    fn handle(&self) -> Result<EngineHandle, String> {
+        lock(&self.engine)
+            .clone()
+            .ok_or_else(|| "clipmesh is not running".to_owned())
+    }
+
+    fn status(&self) -> Status {
+        lock(&self.engine)
+            .as_ref()
+            .map(|h| h.status())
+            .unwrap_or_default()
+    }
+
+    fn start_error(&self) -> Option<String> {
+        lock(&self.start_error).clone()
+    }
+}
+
+/// Starts the engine (unless halted or running); on failure tries again later.
+fn start_engine(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if *lock(&state.halted) || lock(&state.engine).is_some() {
+        return;
+    }
+    match engine::start(state.dir.clone(), Options::app()) {
+        Ok((handle, rx)) => {
+            *lock(&state.start_error) = None;
+            *lock(&state.engine) = Some(handle);
+            tauri::async_runtime::spawn(forward_status(app.clone(), rx));
+        }
+        Err(e) => {
+            *lock(&state.start_error) = Some(format!("{e:#}"));
+            refresh(app);
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(RETRY).await;
+                start_engine(&app);
+            });
+        }
+    }
+}
+
+/// Stops the engine (wiping a received password first). `halt`: stay stopped.
+fn stop_engine(app: &AppHandle, limit: Duration, halt: bool) {
+    let state = app.state::<AppState>();
+    if halt {
+        *lock(&state.halted) = true;
+    }
+    let handle = lock(&state.engine).take();
+    if let Some(h) = handle
+        && let Err(e) = h.shutdown(limit)
+    {
+        eprintln!("{e:#}");
+    }
+}
+
+/// Keeps the tray and the window up to date with the engine's status.
+async fn forward_status(app: AppHandle, mut rx: tokio::sync::watch::Receiver<Status>) {
+    loop {
+        let s = rx.borrow_and_update().clone();
+        show_status(&app, &s);
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+/// Redraws from the current state (after a start error or a menu toggle).
+fn refresh(app: &AppHandle) {
+    let s = app.state::<AppState>().status();
+    show_status(app, &s);
+}
+
+fn show_status(app: &AppHandle, s: &Status) {
+    let start_error = app.state::<AppState>().start_error();
+    let dto = StatusDto::new(s, start_error.as_deref());
+    if let Some(tray) = app.tray_by_id(TRAY) {
+        let icon = if s.connected.is_some() { GREEN } else { GREY };
+        if let Ok(img) = Image::from_bytes(icon) {
+            let _ = tray.set_icon(Some(img));
+        }
+        let _ = tray.set_tooltip(Some(format!("clipmesh - {}", dto.headline)));
+        match build_menu(app, s, &dto.headline) {
+            Ok(menu) => {
+                let _ = tray.set_menu(Some(menu));
+            }
+            Err(e) => eprintln!("cannot build the menu: {e}"),
+        }
+    }
+    let _ = app.emit("status", dto);
+}
+
+fn build_menu(app: &AppHandle, s: &Status, headline: &str) -> tauri::Result<Menu<tauri::Wry>> {
+    let menu = Menu::new(app)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "headline",
+        menu_text(headline),
+        false,
+        None::<&str>,
+    )?)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    if s.devices.is_empty() {
+        menu.append(&MenuItem::with_id(
+            app,
+            "nodevices",
+            "No devices yet",
+            false,
+            None::<&str>,
+        )?)?;
+    }
+    for d in &s.devices {
+        let line = format!("{}  -  {}", d.name, state_label(d.state));
+        menu.append(&MenuItem::with_id(
+            app,
+            format!("device:{}", d.id),
+            menu_text(&line),
+            false,
+            None::<&str>,
+        )?)?;
+    }
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    let running = app.state::<AppState>().handle().is_ok();
+    menu.append(&CheckMenuItem::with_id(
+        app,
+        "pause",
+        "Pause",
+        running,
+        s.paused,
+        None::<&str>,
+    )?)?;
+    menu.append(&CheckMenuItem::with_id(
+        app,
+        "passwords",
+        "Also sync passwords",
+        running,
+        s.passwords,
+        None::<&str>,
+    )?)?;
+    let autostart = app.autolaunch().is_enabled().unwrap_or(false);
+    menu.append(&CheckMenuItem::with_id(
+        app,
+        "autostart",
+        "Start at login",
+        true,
+        autostart,
+        None::<&str>,
+    )?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "pair",
+        "Pair a new device…",
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?)?;
+    Ok(menu)
+}
+
+fn on_menu(app: &AppHandle, id: &str) {
+    let state = app.state::<AppState>();
+    match id {
+        "pause" => {
+            if let Ok(h) = state.handle() {
+                h.pause(!h.status().paused);
+            }
+        }
+        "passwords" => {
+            if let Ok(h) = state.handle()
+                && let Err(e) = h.set_passwords(!h.status().passwords)
+            {
+                eprintln!("{e:#}");
+            }
+        }
+        "autostart" => {
+            let auto = app.autolaunch();
+            let r = if auto.is_enabled().unwrap_or(false) {
+                auto.disable()
+            } else {
+                auto.enable()
+            };
+            if let Err(e) = r {
+                eprintln!("cannot change Start at login: {e}");
+            }
+            refresh(app);
+        }
+        "pair" => show_window(app),
+        "quit" => quit(app),
+        _ => {}
+    }
+}
+
+fn show_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+fn quit(app: &AppHandle) {
+    stop_engine(app, STOP_LIMIT, true);
+    app.exit(0);
+}
+
+// ---- commands for the window (ui/app.js) ----
+
+#[tauri::command]
+fn status(state: tauri::State<'_, AppState>) -> StatusDto {
+    StatusDto::new(&state.status(), state.start_error().as_deref())
+}
+
+#[derive(Serialize)]
+struct CodeDto {
+    pin: String,
+    code: String,
+}
+
+/// Shows a new code. The outcome arrives with the `status` event.
+#[tauri::command]
+async fn show_code(state: tauri::State<'_, AppState>) -> Result<CodeDto, String> {
+    let h = state.handle()?;
+    let pairing = h.pair_host().await.map_err(|e| format!("{e:#}"))?;
+    Ok(CodeDto {
+        pin: pairing.pin,
+        code: pairing.code.to_string(),
+    })
+}
+
+/// Types a code shown on another device. `code`: its connection code, only
+/// needed when it is not on the same network.
+#[tauri::command]
+async fn enter_code(
+    state: tauri::State<'_, AppState>,
+    pin: String,
+    code: Option<String>,
+) -> Result<String, String> {
+    let h = state.handle()?;
+    let target = match code.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) => JoinTarget::Device(
+            c.parse()
+                .map_err(|_| "that connection code is not valid".to_owned())?,
+        ),
+        None => JoinTarget::Search,
+    };
+    let peer = h
+        .pair_join(target, &pin)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(peer.name)
+}
+
+#[tauri::command]
+fn cancel_pairing(state: tauri::State<'_, AppState>) {
+    if let Ok(h) = state.handle() {
+        h.cancel_pairing();
+    }
+}
+
+#[tauri::command]
+fn forget(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
+    let id = id.parse().map_err(|_| "unknown device".to_owned())?;
+    state
+        .handle()?
+        .forget(id)
+        .map(|_| ())
+        .map_err(|e| format!("{e:#}"))
+}
+
+fn main() {
+    let dir = match config::dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+    };
+    let app = tauri::Builder::default()
+        // First: a second copy hands over to this one and exits.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if args.iter().any(|a| a == "--quit") {
+                quit(app);
+            } else {
+                show_window(app);
+            }
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--autostart"]),
+        ))
+        .manage(AppState {
+            dir,
+            engine: Mutex::new(None),
+            start_error: Mutex::new(None),
+            halted: Mutex::new(false),
+        })
+        .invoke_handler(tauri::generate_handler![
+            status,
+            show_code,
+            enter_code,
+            cancel_pairing,
+            forget
+        ])
+        .setup(|app| {
+            // Menu bar only: no Dock icon, no app menu.
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            let handle = app.handle().clone();
+            let menu = build_menu(&handle, &Status::default(), "Starting...")?;
+            TrayIconBuilder::with_id(TRAY)
+                .icon(Image::from_bytes(GREY)?)
+                .tooltip("clipmesh")
+                .menu(&menu)
+                .show_menu_on_left_click(true)
+                .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
+                .build(app)?;
+            start_engine(&handle);
+            let power_app = handle.clone();
+            power::watch(move |sleeping| {
+                let state = power_app.state::<AppState>();
+                if sleeping {
+                    stop_engine(&power_app, SLEEP_LIMIT, true);
+                } else {
+                    *lock(&state.halted) = false;
+                    start_engine(&power_app);
+                }
+            });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window only hides it; the app lives in the tray.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .build(tauri::generate_context!());
+    let app = match app {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: cannot start the app: {e}");
+            std::process::exit(1);
+        }
+    };
+    app.run(|app, event| match event {
+        // The hidden window does not keep the app alive; only Quit ends it.
+        RunEvent::ExitRequested {
+            code: None, api, ..
+        } => api.prevent_exit(),
+        // Quit, logout or shutdown: clear a received password, close cleanly.
+        RunEvent::Exit => stop_engine(app, STOP_LIMIT, true),
+        _ => {}
+    });
+}
