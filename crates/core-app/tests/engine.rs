@@ -459,3 +459,79 @@ async fn a_busy_device_does_not_look_connected_to_a_second_one() -> anyhow::Resu
     stop(&[&a, &b, &c]);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_password_setting_shows_live_on_both_sides() -> anyhow::Result<()> {
+    let mut a = dev("peerpw-a")?;
+    let mut b = dev("peerpw-b")?;
+    // Nobody connected: unknown.
+    assert_eq!(a.handle.status().peer_passwords, None);
+    pair(&a, &b).await?;
+    assert!(connected(&mut a, &mut b).await);
+    let (aid, bid) = (a.id, b.id);
+
+    // Both off: each sees the other as "off", also on its device line.
+    assert!(
+        wait_status(&mut a, 10, |s| s.peer_passwords == Some(false)
+            && s.devices
+                .iter()
+                .any(|d| d.id == bid && d.peer_passwords == Some(false)))
+        .await
+    );
+    assert!(wait_status(&mut b, 10, |s| s.peer_passwords == Some(false)).await);
+
+    // On on B: A learns it live; B still sees A as off.
+    b.handle.set_passwords(true)?;
+    assert!(
+        wait_status(&mut a, 10, |s| s.peer_passwords == Some(true)
+            && s.devices
+                .iter()
+                .any(|d| d.id == bid && d.peer_passwords == Some(true)))
+        .await,
+        "a toggle on B must reach A's status"
+    );
+    assert_eq!(b.handle.status().peer_passwords, Some(false));
+
+    // On on A too: B learns it.
+    a.handle.set_passwords(true)?;
+    assert!(
+        wait_status(&mut b, 10, |s| s.peer_passwords == Some(true)
+            && s.devices
+                .iter()
+                .any(|d| d.id == aid && d.peer_passwords == Some(true)))
+        .await,
+        "a toggle on A must reach B's status"
+    );
+
+    // Off on B again: A sees it, and a password copied on A is held back
+    // (counted for the tray's notification) and never reaches B.
+    b.handle.set_passwords(false)?;
+    assert!(wait_status(&mut a, 10, |s| s.peer_passwords == Some(false)).await);
+    b.clip.copy("b-before");
+    assert!(wait_clip(&a.clip, "b-before").await);
+    assert_eq!(a.handle.status().passwords_held_back, 0);
+    a.clip.copy_password("held-back-pw");
+    assert!(
+        wait_status(&mut a, 10, |s| s.passwords_held_back == 1
+            && s.held_back_by.as_deref() == Some("peerpw-b"))
+        .await,
+        "a held-back password must be reported"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(b.clip.text().as_deref(), Some("b-before"));
+    assert_eq!(a.handle.status().passwords_held_back, 1, "counted once");
+    // B's side holds nothing back (its setting is off: plain skip).
+    assert_eq!(b.handle.status().passwords_held_back, 0);
+
+    // B goes away: unknown again on A.
+    b.handle.shutdown(Duration::from_secs(10))?;
+    assert!(
+        wait_status(&mut a, 15, |s| s.connected.is_none()
+            && s.peer_passwords.is_none()
+            && s.devices.iter().all(|d| d.peer_passwords.is_none()))
+        .await,
+        "no session: the peer's setting is unknown"
+    );
+    stop(&[&a, &b]);
+    Ok(())
+}

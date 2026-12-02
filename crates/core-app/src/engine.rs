@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail};
 use core_clip::Clipboard;
-use core_clip::sync::{Control, DEFAULT_POLL, SyncOptions, run_sync_live};
+use core_clip::sync::{Control, DEFAULT_POLL, SyncEvent, SyncOptions, run_sync_events};
 use core_crypto::pairing::{is_pin, new_pin};
 use core_net::{Accepted, CLIP_ALPN, ClipRx, ClipTx, Node, PAIR_ALPN, Paired};
 use iroh::{EndpointAddr, EndpointId};
@@ -31,6 +31,15 @@ pub struct Status {
     pub connected: Option<String>,
     /// Its device key.
     pub connected_id: Option<EndpointId>,
+    /// Whether the connected device accepts passwords (its "Also sync
+    /// passwords"), as it announced it live; `None` while nobody is connected.
+    /// Passwords move only when this and [`Status::passwords`] are both on.
+    pub peer_passwords: Option<bool>,
+    /// Counts the copied passwords held back because the other device does not
+    /// accept passwords (this one has them on). Only grows while the engine runs.
+    pub passwords_held_back: u64,
+    /// The device the last password was held back for.
+    pub held_back_by: Option<String>,
     /// Every paired device, then every unpaired clipmesh device nearby.
     pub devices: Vec<DeviceStatus>,
     /// Pause is on: nothing is sent or applied.
@@ -95,6 +104,9 @@ pub struct DeviceStatus {
     /// The paired name, or a short form of the key for unpaired devices.
     pub name: String,
     pub state: DeviceState,
+    /// Connected only: whether it accepts passwords (see
+    /// [`Status::peer_passwords`]).
+    pub peer_passwords: Option<bool>,
 }
 
 /// How an engine runs.
@@ -279,8 +291,7 @@ where
             };
             engine_shared.status.send_modify(|s| {
                 s.phase = phase;
-                s.connected = None;
-                s.connected_id = None;
+                clear_connected(s);
             });
             // Free the device for the next start before saying "done".
             drop(lock);
@@ -521,10 +532,7 @@ async fn run<C: EngineClipboard, F: FnOnce() -> anyhow::Result<C>>(
     if let Some(clip) = clip.as_mut() {
         clip.wipe_secret();
     }
-    shared.status.send_modify(|s| {
-        s.connected = None;
-        s.connected_id = None;
-    });
+    shared.status.send_modify(clear_connected);
     pairing.cancel();
     acceptor.abort();
     drop(nearby);
@@ -703,6 +711,13 @@ async fn commands(
     }
 }
 
+/// Nobody is connected any more.
+fn clear_connected(s: &mut Status) {
+    s.connected = None;
+    s.connected_id = None;
+    s.peer_passwords = None;
+}
+
 fn set_pairing(s: &mut Status, p: PairingState) -> bool {
     let changed = s.pairing != p;
     s.pairing = p;
@@ -741,24 +756,31 @@ impl Drop for HostCleanup {
 
 /// Builds the device list: paired devices first (in pairing order), then
 /// unpaired ones seen nearby.
+///
+/// `peer_passwords` belongs to the `connected` device.
 pub fn device_states(
     paired: &config::Paired,
     connected: Option<EndpointId>,
+    peer_passwords: Option<bool>,
     nearby: &BTreeSet<EndpointId>,
 ) -> Vec<DeviceStatus> {
     let mut out: Vec<DeviceStatus> = paired
         .devices
         .iter()
-        .map(|d| DeviceStatus {
-            id: d.id,
-            name: d.name.clone(),
-            state: if connected == Some(d.id) {
-                DeviceState::Connected
-            } else if nearby.contains(&d.id) {
-                DeviceState::Nearby
-            } else {
-                DeviceState::NotNearby
-            },
+        .map(|d| {
+            let is_connected = connected == Some(d.id);
+            DeviceStatus {
+                id: d.id,
+                name: d.name.clone(),
+                state: if is_connected {
+                    DeviceState::Connected
+                } else if nearby.contains(&d.id) {
+                    DeviceState::Nearby
+                } else {
+                    DeviceState::NotNearby
+                },
+                peer_passwords: if is_connected { peer_passwords } else { None },
+            }
         })
         .collect();
     out.extend(
@@ -769,6 +791,7 @@ pub fn device_states(
                 id: *id,
                 name: short_id(id),
                 state: DeviceState::NearbyUnpaired,
+                peer_passwords: None,
             }),
     );
     out
@@ -793,7 +816,7 @@ async fn track_devices(
         if let Ok(paired) = config::Paired::load(dir) {
             let seen = nearby.borrow_and_update().clone();
             status.send_if_modified(|s| {
-                let devices = device_states(&paired, s.connected_id, &seen);
+                let devices = device_states(&paired, s.connected_id, s.peer_passwords, &seen);
                 let changed = devices != s.devices;
                 s.devices = devices;
                 changed
@@ -870,8 +893,10 @@ async fn serve<C: EngineClipboard>(
         }
         let peer = printable(&now.name(&peer_id));
         let link = tx.link();
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let ctl = shared.ctl.subscribe();
         let result = tokio::select! {
-            r = run_sync_live(&mut *clip, tx, rx, opts, shared.ctl.subscribe()) => r,
+            r = run_sync_events(&mut *clip, tx, rx, opts, ctl, Some(events_tx)) => r,
             _ = forgotten(dir, peer_id) => {
                 eprintln!("{peer} was removed from the paired devices - stopped syncing with it");
                 Ok(())
@@ -879,17 +904,16 @@ async fn serve<C: EngineClipboard>(
             // "Connected" only once the other side really syncs with us: a
             // device busy with another one lets the connection in, then turns
             // it away without ever answering.
-            _ = announce_when_answered(&link, status, &peer, peer_id) => Ok(()),
+            // Also keeps the peer's password setting in the status, live.
+            _ = watch_peer(&link, status, &peer, peer_id) => Ok(()),
+            _ = report_events(events, status, &peer) => Ok(()),
             // One peer at a time: others are turned away at once ("busy"), so
             // their dial fails instead of waiting in a queue.
             _ = turn_away_others(&mut incoming) => Ok(()),
         };
         // The forgotten branch drops the session before it can clean up.
         clip.wipe_secret();
-        status.send_modify(|s| {
-            s.connected = None;
-            s.connected_id = None;
-        });
+        status.send_modify(clear_connected);
         match result {
             Ok(()) => eprintln!("stopped syncing with {peer}"),
             Err(_) if link.was_refused() => {
@@ -901,8 +925,12 @@ async fn serve<C: EngineClipboard>(
     }
 }
 
-/// Sets `connected` once the peer has answered, then waits forever.
-async fn announce_when_answered(
+/// How often the peer's password setting is looked at (a cheap atomic read).
+const PEER_LOOK: Duration = Duration::from_millis(100);
+
+/// Sets `connected` once the peer has answered, then keeps `peer_passwords`
+/// in step with what it announces. Never returns.
+async fn watch_peer(
     link: &core_net::ClipLink,
     status: &watch::Sender<Status>,
     peer: &str,
@@ -915,7 +943,34 @@ async fn announce_when_answered(
     status.send_modify(|s| {
         s.connected = Some(peer.to_owned());
         s.connected_id = Some(peer_id);
+        s.peer_passwords = link.peer_passwords();
     });
+    loop {
+        tokio::time::sleep(PEER_LOOK).await;
+        let now = link.peer_passwords();
+        // Only real changes: the tray redraws on every status change.
+        status.send_if_modified(|s| {
+            let changed = s.peer_passwords != now;
+            s.peer_passwords = now;
+            changed
+        });
+    }
+}
+
+/// Counts the session's [`SyncEvent`]s into the status. Never returns.
+async fn report_events(
+    mut events: mpsc::UnboundedReceiver<SyncEvent>,
+    status: &watch::Sender<Status>,
+    peer: &str,
+) {
+    while let Some(event) = events.recv().await {
+        match event {
+            SyncEvent::PasswordHeldBack => status.send_modify(|s| {
+                s.passwords_held_back = s.passwords_held_back.wrapping_add(1);
+                s.held_back_by = Some(peer.to_owned());
+            }),
+        }
+    }
     std::future::pending().await
 }
 
@@ -973,12 +1028,15 @@ mod tests {
         paired.add(id(2), "iPhone");
         paired.add(id(3), "Laptop");
         let nearby: BTreeSet<_> = [id(1), id(3), id(9)].into();
-        let list = device_states(&paired, Some(id(1)), &nearby);
+        let list = device_states(&paired, Some(id(1)), Some(false), &nearby);
         let states: Vec<_> = list.iter().map(|d| (d.name.as_str(), d.state)).collect();
         assert_eq!(states[0], ("Mac", DeviceState::Connected));
         assert_eq!(states[1], ("iPhone", DeviceState::NotNearby));
         assert_eq!(states[2], ("Laptop", DeviceState::Nearby));
         assert_eq!(list[3].state, DeviceState::NearbyUnpaired);
+        // The peer's password setting belongs to the connected device only.
+        assert_eq!(list[0].peer_passwords, Some(false));
+        assert!(list[1..].iter().all(|d| d.peer_passwords.is_none()));
         assert_eq!(list[3].id, id(9));
         assert!(list[3].name.starts_with("device "));
         assert_eq!(list.len(), 4);

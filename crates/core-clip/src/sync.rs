@@ -61,6 +61,15 @@ impl Control {
     }
 }
 
+/// Something the user may want to hear about (the tray shows a notification;
+/// the CLI prints its own message either way).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncEvent {
+    /// A copied password was held back: passwords are on here, but the other
+    /// device said it does not accept them.
+    PasswordHeldBack,
+}
+
 /// [`run_sync_with`] with passwords off.
 pub async fn run_sync<C: Clipboard>(
     clip: C,
@@ -102,11 +111,23 @@ pub async fn run_sync_with<C: Clipboard>(
 /// (`opts.passwords` is ignored). A password setting change is announced to the
 /// peer at once; switching it off clears a received password right away.
 pub async fn run_sync_live<C: Clipboard>(
+    clip: C,
+    tx: ClipTx,
+    rx: ClipRx,
+    opts: SyncOptions,
+    ctl: watch::Receiver<Control>,
+) -> anyhow::Result<()> {
+    run_sync_events(clip, tx, rx, opts, ctl, None).await
+}
+
+/// Like [`run_sync_live`], and also reports [`SyncEvent`]s on `events`.
+pub async fn run_sync_events<C: Clipboard>(
     mut clip: C,
     mut tx: ClipTx,
     mut rx: ClipRx,
     opts: SyncOptions,
     mut ctl: watch::Receiver<Control>,
+    events: Option<mpsc::UnboundedSender<SyncEvent>>,
 ) -> anyhow::Result<()> {
     let mut now_ctl = *ctl.borrow_and_update();
     let mut ctl_open = true;
@@ -143,6 +164,7 @@ pub async fn run_sync_live<C: Clipboard>(
         tx: &mut tx,
         live: ctl.clone(),
         seen_pauses: now_ctl.pauses,
+        events,
     };
     // After a resume, sending waits until the clipboard could be read once, so a
     // copy made while paused is never taken for a new one.
@@ -354,6 +376,8 @@ struct Outbox<'a> {
     live: watch::Receiver<Control>,
     /// [`Control::pauses`] as last handled by the loop.
     seen_pauses: u64,
+    /// Where [`SyncEvent`]s go, if anyone listens.
+    events: Option<mpsc::UnboundedSender<SyncEvent>>,
 }
 
 impl Outbox<'_> {
@@ -369,6 +393,11 @@ impl Outbox<'_> {
     fn hold(&self) -> bool {
         let live = self.live.borrow();
         live.paused || live.pauses != self.seen_pauses
+    }
+    fn report(&self, event: SyncEvent) {
+        if let Some(events) = &self.events {
+            let _ = events.send(event);
+        }
     }
 }
 
@@ -450,6 +479,7 @@ async fn sensitive_copy(
             "did not send a password - the other device does not accept passwords \
              (start its sync with  --with-passwords )"
         );
+        out.report(SyncEvent::PasswordHeldBack);
         Ok(())
     } else {
         guard.local_change(text);
