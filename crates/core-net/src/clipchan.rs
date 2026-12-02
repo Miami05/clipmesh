@@ -2,7 +2,7 @@
 //! carrying framed clipboard text in both directions.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use anyhow::{Context, anyhow, bail};
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
@@ -50,6 +50,9 @@ pub struct ClipTx {
     send: SendStream,
     /// Set by the receiving half when the peer says it accepts passwords.
     peer_accepts: Arc<AtomicU8>,
+    /// The peer refused us as not paired (kept: our own close replaces the
+    /// connection's close reason).
+    refused: Arc<AtomicBool>,
 }
 
 /// A handle to a clip connection, kept to learn how it ended.
@@ -57,6 +60,7 @@ pub struct ClipTx {
 pub struct ClipLink {
     conn: Connection,
     peer_accepts: Arc<AtomicU8>,
+    refused: Arc<AtomicBool>,
 }
 
 impl ClipLink {
@@ -76,14 +80,20 @@ impl ClipLink {
         }
     }
 
-    /// True if the other device closed the connection because we are not paired.
+    /// True if the other device closed the connection because we are not
+    /// paired. Also after [`ClipTx::close`]: closing it ourselves afterwards
+    /// does not hide the refusal.
     pub fn was_refused(&self) -> bool {
-        matches!(
-            self.conn.close_reason(),
-            Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
-                if c.error_code == VarInt::from_u32(CLOSE_REFUSED)
-        )
+        self.refused.load(Ordering::SeqCst) || closed_as_refused(&self.conn)
     }
+}
+
+fn closed_as_refused(conn: &Connection) -> bool {
+    matches!(
+        conn.close_reason(),
+        Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
+            if c.error_code == VarInt::from_u32(CLOSE_REFUSED)
+    )
 }
 
 /// Receiving half of a clip channel.
@@ -182,6 +192,7 @@ impl ClipTx {
         ClipLink {
             conn: self.conn.clone(),
             peer_accepts: self.peer_accepts.clone(),
+            refused: self.refused.clone(),
         }
     }
 
@@ -228,6 +239,9 @@ impl ClipTx {
 
     /// Ends the channel and the connection.
     pub fn close(mut self) {
+        if closed_as_refused(&self.conn) {
+            self.refused.store(true, Ordering::SeqCst);
+        }
         let _ = self.send.finish();
         self.conn.close(VarInt::from_u32(CLOSE_OK), b"bye");
     }
@@ -259,6 +273,7 @@ fn halves(conn: Connection, send: SendStream, recv: RecvStream) -> (ClipTx, Clip
             conn,
             send,
             peer_accepts: peer_accepts.clone(),
+            refused: Arc::new(AtomicBool::new(false)),
         },
         ClipRx { recv, peer_accepts },
     )

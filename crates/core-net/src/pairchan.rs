@@ -12,6 +12,10 @@
 //! 7. H closes (`CLOSE_OK`); if J's `saved` never came, H takes its entry back.
 //!    If H closes any other way (cancelled, quit), J takes its entry back too.
 //!
+//! Between its save and the end (H: J's `saved`; J: H's close) an entry is
+//! provisional: [`PairStore::keep`] marks it final. Stores must not trust a
+//! provisional entry for sync, so an attempt that is taken back never synced.
+//!
 //! One case is left, as in any two-party handshake: J stored, but its last
 //! `saved` was lost on the way. Then only J lists H, and their sync is refused
 //! ("pair again"). Never the reverse: a device trusted although the other side
@@ -68,6 +72,10 @@ pub trait PairStore {
     /// it stored us too. Must restore what was there before (a device that was
     /// already paired stays paired).
     fn undo(&self, peer: &Paired);
+    /// The pairing of a [`PairStore::save`] is final: the other device
+    /// confirmed it stored us too. Until then (or an [`PairStore::undo`]) the
+    /// entry must not be trusted for anything else, e.g. clipboard sync.
+    fn keep(&self, _peer: &Paired) {}
 }
 
 impl Node {
@@ -198,7 +206,10 @@ async fn join_exchange(
             store.undo(&paired);
             bail!("the other device stopped pairing - try again");
         }
-        _ => Ok(paired),
+        _ => {
+            store.keep(&paired);
+            Ok(paired)
+        }
     }
 }
 
@@ -262,7 +273,9 @@ struct Undo<'a, S: PairStore> {
 
 impl<S: PairStore> Undo<'_, S> {
     fn keep(&mut self) -> Paired {
-        self.paired.take().expect("kept once")
+        let p = self.paired.take().expect("kept once");
+        self.store.keep(&p);
+        p
     }
 }
 
