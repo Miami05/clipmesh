@@ -369,6 +369,14 @@ fn main() {
             forget
         ])
         .setup(|app| {
+            // Getting here means no other copy is running (the single-instance
+            // plugin hands `--quit` to a running one and exits first). Then
+            // there is nothing to quit: end before starting the engine, so no
+            // device lock is taken.
+            if std::env::args().skip(1).any(|a| a == "--quit") {
+                eprintln!("clipmesh is not running");
+                std::process::exit(0);
+            }
             // Menu bar only: no Dock icon, no app menu.
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
