@@ -55,6 +55,8 @@
 - **Change from the plan:** pairing stays in `clipd` (`pair.rs`, now under the lock). Pairing through the running engine moves to 2d.3, where the app needs it.
 - `pause_sends_and_applies_nothing`, `toggling_passwords_on_reaches_the_peer` (which also covers "OFF wipes"), `second_instance_is_refused` and `settings_round_trip_and_defaults` are green.
 - Live check: a second `clipd sync` or `clipd pair` while sync runs is refused.
+- Reviews: the Sol fixes (live settings at send time, re-check after flush, retrying reseed on resume, wipe before announce) and the Fable fixes (no flush while the resume reseed is pending; no "sending a password" log while paused; the toggle test polls).
+- Known, for 2d.3: the watch keeps only the latest value. A pause and resume that both happen while the loop is blocked in a send (up to the 30 s IO timeout) is never seen, so the copy made while paused can go out. Fix in 2d.3 with a pause counter in `Control` if the tray can toggle that fast. Also, `engine::run` does not watch `stop` during bind/online (bounded by a timeout).
 
 ## 2d.2 — Devices around you (discovery + status)
 

@@ -372,12 +372,22 @@ async fn toggling_passwords_on_reaches_the_peer() -> anyhow::Result<()> {
     let (tasks, node_a, a_ctl, b_ctl) =
         pair_live(clip_a.clone(), clip_b.clone(), on, Control::default()).await?;
     b_ctl.send(on)?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
+    // B's "yes" reaches A at some point; a password copied before that is
+    // (correctly) not sent, so copy fresh ones until one arrives.
     clip_a.set_sensitive(true);
-    clip_a.clone().set_text("hunter2")?;
+    let mut arrived = None;
+    for i in 0..20 {
+        let pw = format!("hunter2-{i}");
+        clip_a.clone().set_text(&pw)?;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if clip_b.clone().get_text()?.as_deref() == Some(pw.as_str()) {
+            arrived = Some(pw);
+            break;
+        }
+    }
     assert!(
-        wait_for(&mut clip_b.clone(), "hunter2").await,
+        arrived.is_some(),
         "after B switched passwords on, A must send them"
     );
 
