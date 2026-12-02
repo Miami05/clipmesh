@@ -45,18 +45,31 @@ impl Node {
     /// connects directly, even without internet). Without it, it only looks.
     pub fn nearby(&self, announce: bool) -> anyhow::Result<Nearby> {
         let me = self.endpoint_id();
-        let mdns = MdnsAddressLookup::builder()
+        let unavailable =
+            |e: &dyn std::fmt::Display| anyhow!("local network discovery is not available: {e}");
+        if announce {
+            // Announces this device and feeds local addresses to the endpoint.
+            let announcer = MdnsAddressLookup::builder()
+                .service_name(SERVICE)
+                .build(me)
+                .map_err(|e| unavailable(&e))?;
+            self.ep
+                .address_lookup()
+                .map_err(|e| unavailable(&e))?
+                .add(announcer);
+        }
+        // A separate, silent listener for the device list: the endpoint's own
+        // instance hides "discovered" events for a device it is currently
+        // looking up (e.g. while dialling it), which would leave that device
+        // "not nearby".
+        let listener = MdnsAddressLookup::builder()
             .service_name(SERVICE)
-            .advertise(announce)
+            .advertise(false)
             .build(me)
-            .map_err(|e| anyhow!("local network discovery is not available: {e}"))?;
-        self.ep
-            .address_lookup()
-            .map_err(|e| anyhow!("local network discovery is not available: {e}"))?
-            .add(mdns.clone());
+            .map_err(|e| unavailable(&e))?;
         let (tx, rx) = watch::channel(BTreeSet::new());
         let task = tokio::spawn(async move {
-            let mut events = mdns.subscribe().await;
+            let mut events = listener.subscribe().await;
             while let Some(event) = events.next().await {
                 match event {
                     DiscoveryEvent::Discovered { endpoint_info, .. } => {
