@@ -535,3 +535,165 @@ async fn peer_password_setting_shows_live_on_both_sides() -> anyhow::Result<()> 
     stop(&[&a, &b]);
     Ok(())
 }
+
+/// A joiner's store that says when the host has stored it (the host sends
+/// "saved" first), waits for the test, then fails (the joiner's disk is full).
+struct GateStore {
+    saved: Mutex<std::sync::mpsc::Sender<()>>,
+    go: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl core_net::PairStore for GateStore {
+    fn save(&self, _peer: &core_net::Paired) -> anyhow::Result<()> {
+        let _ = self.saved.lock().unwrap().send(());
+        let _ = self
+            .go
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(20));
+        anyhow::bail!("disk full")
+    }
+    fn undo(&self, _peer: &core_net::Paired) {}
+}
+
+/// Astra, 2d.3 review: the host stores the joiner before the joiner confirmed.
+/// In that window the joiner must not be able to sync (and get clips from an
+/// attempt that is then taken back).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pairing_not_confirmed_yet_cannot_sync() -> anyhow::Result<()> {
+    let a = dev("prov-a")?;
+    a.clip.copy("on-a");
+    let code = a.handle.pair_host().await?;
+    let addr = a.handle.endpoint_addr().await?;
+    let j = Arc::new(core_net::Node::bind(false).await?);
+    let jid = j.endpoint_id();
+    let (saved_tx, saved_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let store = Arc::new(GateStore {
+        saved: Mutex::new(saved_tx),
+        go: Mutex::new(go_rx),
+    });
+    let (jn, st, to, pin) = (j.clone(), store.clone(), addr.clone(), code.pin.clone());
+    let joiner = tokio::spawn(async move { jn.pair_join(to, &pin, "joiner", &*st).await });
+    tokio::task::spawn_blocking(move || saved_rx.recv_timeout(Duration::from_secs(20))).await??;
+    // A has stored J (and told it "saved"); J has not confirmed yet.
+    assert!(config::Paired::load(&a.dir)?.contains(&jid));
+    let (tx, mut rx) = j.connect_clip(addr).await?;
+    let got = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+    assert!(
+        !matches!(got, Ok(Ok(Some(_)))),
+        "an unconfirmed pairing must not receive clips: {got:?}"
+    );
+    assert!(
+        tx.link().was_refused(),
+        "an unconfirmed pairing must be refused for sync"
+    );
+    let _ = go_tx.send(());
+    assert!(joiner.await?.is_err(), "J could not store: no pairing");
+    // A takes its entry back.
+    let mut gone = false;
+    for _ in 0..100 {
+        if !config::Paired::load(&a.dir)?.contains(&jid) {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gone, "the host must take back what J never confirmed");
+    a.handle.cancel_pairing();
+    j.close().await;
+    stop(&[&a]);
+    Ok(())
+}
+
+/// Makes the settings file impossible to write (a folder in its place).
+fn break_settings(dir: &std::path::Path) {
+    let path = dir.join("settings.txt");
+    let _ = std::fs::remove_file(&path);
+    std::fs::create_dir_all(path.join("blocked")).unwrap();
+}
+
+/// Astra/Fable, 2d.3 review: turning passwords off must take effect (and wipe
+/// a received one) even when the setting cannot be saved; turning them on
+/// must not take effect unsaved.
+#[tokio::test(flavor = "multi_thread")]
+async fn passwords_off_when_save_fails() -> anyhow::Result<()> {
+    let mut a = dev("pwfail-a")?;
+    let mut b = dev("pwfail-b")?;
+    pair(&a, &b).await?;
+    assert!(connected(&mut a, &mut b).await);
+    a.handle.set_passwords(true)?;
+    b.handle.set_passwords(true)?;
+    let mut arrived = false;
+    for i in 0..20 {
+        let pw = format!("pw-{i}");
+        a.clip.copy_password(&pw);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if b.clip.text().as_deref() == Some(pw.as_str()) {
+            arrived = true;
+            break;
+        }
+    }
+    assert!(arrived, "password must arrive on B first");
+    break_settings(&b.dir);
+    let err = b
+        .handle
+        .set_passwords(false)
+        .expect_err("the save fails and must say so");
+    assert!(format!("{err:#}").contains("could not be saved"), "{err:#}");
+    assert!(!b.handle.status().passwords, "off must apply anyway");
+    assert!(
+        wait_status(&mut a, 10, |s| s.peer_passwords == Some(false)).await,
+        "the peer must learn it is off"
+    );
+    let mut wiped = false;
+    for _ in 0..30 {
+        if b.clip.text().is_none() {
+            wiped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(wiped, "off must wipe the received password at once");
+    // On cannot be saved: it stays off.
+    assert!(b.handle.set_passwords(true).is_err());
+    assert!(!b.handle.status().passwords, "on must not apply unsaved");
+    stop(&[&a, &b]);
+    Ok(())
+}
+
+/// Fable, 2d.3 review: a device forgotten by its peer must hear "pair again"
+/// (the refusal used to be lost) and must not redial it in a tight loop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_forgotten_by_its_peer_is_told_to_pair_again() -> anyhow::Result<()> {
+    // Roles by key: B (smaller key) is the one that dials A.
+    let mut dirs: Vec<(EndpointId, PathBuf)> = ["refuse-1", "refuse-2"]
+        .iter()
+        .map(|n| {
+            let d = fresh_dir(n);
+            (config::device_key(&d).unwrap().public(), d)
+        })
+        .collect();
+    dirs.sort_by(|x, y| x.0.as_bytes().cmp(y.0.as_bytes()));
+    let mut b = start_dev(dirs[0].1.clone(), options("refuse-b"), TestClip::default())?;
+    let mut a = start_dev(dirs[1].1.clone(), options("refuse-a"), TestClip::default())?;
+    pair(&a, &b).await?;
+    assert!(connected(&mut a, &mut b).await);
+    assert_eq!(b.handle.status().refused_by, None);
+    assert!(a.handle.forget(b.id)?);
+    assert!(
+        wait_status(&mut b, 20, |s| s.refused_by.as_deref() == Some("refuse-a")
+            && s.connected.is_none())
+        .await,
+        "B must learn that A forgot it"
+    );
+    // Pairing again clears it, and sync comes back.
+    pair(&a, &b).await?;
+    assert!(
+        wait_status(&mut b, 10, |s| s.refused_by.is_none()).await,
+        "a new pairing ends the refusal"
+    );
+    assert!(connected(&mut a, &mut b).await);
+    stop(&[&a, &b]);
+    Ok(())
+}
