@@ -153,6 +153,7 @@ pub async fn run_sync_live<C: Clipboard>(
         tokio::select! {
             // A settings change is handled before anything else that is ready
             // at the same time: a poll must never act on a pause it has not seen.
+            // (The settings change rarely, so this cannot starve the others.)
             biased;
             changed = ctl.changed(), if ctl_open => {
                 if changed.is_err() {
@@ -180,6 +181,11 @@ pub async fn run_sync_live<C: Clipboard>(
                 }
                 now_ctl = new;
                 out.seen_pauses = new.pauses;
+            }
+            // Second, so a peer that keeps sending cannot hold off the clearing
+            // of a received password.
+            _ = wait_until(wipe_at) => {
+                secret = wipe(&mut clip, &mut guard, secret.take());
             }
             msg = incoming.recv() => match msg {
                 Some(Ok(Some(_))) if now_ctl.paused => {
@@ -247,9 +253,6 @@ pub async fn run_sync_live<C: Clipboard>(
                 Some(Ok(None)) | None => break Ok(()),
                 Some(Err(e)) => break Err(e),
             },
-            _ = wait_until(wipe_at) => {
-                secret = wipe(&mut clip, &mut guard, secret.take());
-            }
             _ = tick.tick() => {
                 if now_ctl.paused {
                     continue;
