@@ -182,9 +182,10 @@ async fn host_cancelled_before_the_joiner_confirmed_keeps_nothing() -> anyhow::R
         hb.pair_host(conn, "777888", "PC", || true, &*hs).await
     });
     // The joiner runs on its own task: its slow save blocks that thread only.
+    let join_store = Arc::new(SlowStore(Store::default()));
+    let js = join_store.clone();
     let joiner = tokio::spawn(async move {
-        let store = SlowStore(Store::default());
-        let r = a.pair_join(addr, "777888", "Mac", &store).await;
+        let r = a.pair_join(addr, "777888", "Mac", &*js).await;
         a.close().await;
         r
     });
@@ -198,11 +199,18 @@ async fn host_cancelled_before_the_joiner_confirmed_keeps_nothing() -> anyhow::R
     .await?;
     host.abort();
     let _ = host.await;
-    let _ = tokio::time::timeout(LIMIT, joiner).await?;
+    let joined = tokio::time::timeout(LIMIT, joiner).await??;
     assert_eq!(host_store.saved.lock().unwrap().len(), 1);
     assert!(
         host_store.kept().is_empty(),
         "a cancelled host must take back what the joiner never confirmed"
+    );
+    // The joiner reports failure and does not keep the host either (Fable, 2d.3).
+    assert!(joined.is_err(), "the joiner must not report success");
+    assert_eq!(join_store.0.saved.lock().unwrap().len(), 1);
+    assert!(
+        join_store.0.kept().is_empty(),
+        "a joiner whose host went away must take back its own save"
     );
     b.close().await;
     Ok(())
