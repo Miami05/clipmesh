@@ -97,6 +97,51 @@
   - Quit wipes a received password;
   - the reboot comes back by itself.
 
+**As built (2026-12-02):**
+- **Engine handle.** `engine::start(dir, Options) -> (EngineHandle, watch<Status>)` takes the device lock at once (so "already running" comes back immediately), then runs the engine on its own thread and tokio runtime. The clipboard future never has to be `Send`.
+  - `EngineHandle` has `pause`, `set_passwords` (saved in `settings.txt` only in app mode; the CLI's `--with-passwords` neither reads nor writes it), `forget(id)`, `pair_host() -> HostPairing { pin, code, result }`, `pair_join(target, pin)`, `cancel_pairing`, `shutdown(limit)` / `stop()`, `status()` and `subscribe()`.
+  - `Status` also has `paused`, `passwords`, `phase` (Starting/Offline/Online/Stopped/Failed) and `pairing`.
+  - Shutdown wipes a received password first, then closes the network (bounded to 3 s). It also returns promptly during bind.
+  - Being offline at startup is no longer fatal: the engine shows `Offline` until the relay answers.
+- **Pairing inside the engine.** One accept loop runs for the whole life of the engine. It completes up to 16 handshakes side by side and hands each connection out by ALPN (sync or the shown code), so pairing works during a live session on the same key and endpoint. Busy or "no code shown" now closes with `CLOSE_BUSY`, never with "unknown device". A new pairing or a forget restarts the dialling round, so a new device that this side must dial gets dialled at once.
+- **Concurrent host (the 2d.2 leftover).**
+  - Up to 4 attempts run at once.
+  - A guess is taken from the 5-guess budget the moment a joiner's confirmation frame arrives, before it is checked. Attempts running side by side therefore cannot get more than 5 guesses between them. With no guess left, the attempt ends unanswered.
+  - An attempt that has not guessed within 10 s is dropped and costs nothing. When all slots are full, a new attempt pushes out the oldest one that has not guessed; one that has guessed is never pushed out.
+- **`clipmesh/pair/1` with a "saved" step.**
+  - Order: H checks J's guess, then sends its confirmation and name. J sends its name. H stores J and says `saved`. J stores H only then, and says `saved`. Without J's `saved`, H takes its entry back, restoring the earlier name if the device was already paired.
+  - Residual, documented: if J's last `saved` is lost, only J lists H. Their sync is then refused with "pair again"; never the reverse.
+  - `/0` is gone, and the beacon is `clipmesh-pair/1`. `clipd pair` uses the same code (engine in pairing-only mode: no clipboard, no mDNS).
+- **Pause counter (the 2d.1 leftover).** `Control::pauses` counts every switch to paused. A pause and resume that the sync loop never saw separately therefore still keep the copy made in between at home.
+- **Tray app.** `apps/tray` is crate `clipmesh-tray`: Tauri 2.13, plain HTML/JS, `withGlobalTauri`, CSP `'self'`, capabilities limited to event listen/unlisten.
+  - **Tray and menu:** the tray is green while syncing and grey otherwise. The menu lists the devices with their states, then Pause, Also sync passwords, Start at login, Pair a new device… and Quit.
+  - **Window:** Show code (the 6 digits plus the connection code), Enter code (6 boxes, paste works, optional connection code), and the devices with Forget. Peer names are set only with `textContent`, and the PIN never goes on a command line.
+  - **macOS:** `ActivationPolicy::Accessory`, so there is no Dock icon.
+  - **Quit, logout and shutdown:** these arrive as `RunEvent::Exit`. tao raises it on Windows `WM_ENDSESSION` and on macOS `applicationWillTerminate`. The app then calls `shutdown(5 s)`.
+  - **Sleep:** stops the engine with `shutdown(2 s)`, and waking starts it again. Windows uses `PowerRegisterSuspendResumeNotification`; macOS uses the NSWorkspace WillSleep/DidWake notifications.
+  - **Plugins:** single-instance (a second copy shows the window; `--quit` asks the running one to quit gracefully) and autostart.
+  - **Engine refused at start** (e.g. `clipd sync` runs): the menu says why, and the app retries every 15 s.
+- **CI.** The tray is a workspace member, so there is one `Cargo.lock`, `-p` works, and the local gates cover it. The ubuntu leg passes `--exclude clipmesh-tray`, because Tauri needs webkit2gtk and the Linux app is Phase 8. Windows and macOS build and test it. `cargo test` now runs with `--locked`.
+- **Tests:**
+  - `core-net/tests/pairing.rs`: both store, wrong code stores nothing, a joiner that cannot store makes the host take it back, a host that cannot store means the joiner stores nothing, no guess left means no answer.
+  - `core-app/tests/engine.rs` (two or three engines in one process, direct connections only):
+    - pairing through the handles, then sync both ways;
+    - pause, passwords (saved) and forget through the handle;
+    - shutdown in the middle of a session wipes the password (mutation-checked), then the same folder starts again;
+    - a second engine is refused;
+    - the CLI password flag is not saved;
+    - pairing works while a session runs;
+    - 6 stalled attempts do not block a real one;
+    - every wrong code counts and stalls do not.
+  - Also: `pause_and_resume_between_two_looks_still_counts`, the `FileStore` undo test and the tray status tests.
+- **Local check (Windows):** the app starts (scratch config folder), and `clipd sync` is refused with "already running". A second launch shows the window, `--quit` ends the app in about 1 s, and `clipd sync` starts afterwards.
+- **Not done / known:**
+  - The macOS-only code (`power.rs` NSWorkspace part, `set_activation_policy`) has not been compiled locally. CI on macOS is its first compile.
+  - Windows does not tighten the config folder's access list yet (Unix sets 0700/0600). Still open.
+  - There is no setting to turn off announcing on the local network (from 2d.2). Still open.
+  - The app has no "are you sure" prompt when Also sync passwords is switched on.
+  - The menu is rebuilt on every status change.
+
 ## 2d.4 — v0.1 release
 
 **Steps:**
