@@ -49,6 +49,8 @@ struct AppState {
     start_error: Mutex<Option<String>>,
     /// Asleep or quitting: do not start the engine again.
     halted: Mutex<bool>,
+    /// Pause, kept across a restart of the engine (sleep and wake).
+    paused: Mutex<bool>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -82,6 +84,9 @@ fn start_engine(app: &AppHandle) {
     }
     match engine::start(state.dir.clone(), Options::app()) {
         Ok((handle, rx)) => {
+            if *lock(&state.paused) {
+                handle.pause(true);
+            }
             *lock(&state.start_error) = None;
             *lock(&state.engine) = Some(handle);
             tauri::async_runtime::spawn(forward_status(app.clone(), rx));
@@ -221,7 +226,9 @@ fn on_menu(app: &AppHandle, id: &str) {
     match id {
         "pause" => {
             if let Ok(h) = state.handle() {
-                h.pause(!h.status().paused);
+                let on = !h.status().paused;
+                *lock(&state.paused) = on;
+                h.pause(on);
             }
         }
         "passwords" => {
@@ -352,6 +359,7 @@ fn main() {
             engine: Mutex::new(None),
             start_error: Mutex::new(None),
             halted: Mutex::new(false),
+            paused: Mutex::new(false),
         })
         .invoke_handler(tauri::generate_handler![
             status,

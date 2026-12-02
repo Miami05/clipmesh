@@ -56,9 +56,16 @@ pub struct ClipTx {
 #[derive(Clone)]
 pub struct ClipLink {
     conn: Connection,
+    peer_accepts: Arc<AtomicU8>,
 }
 
 impl ClipLink {
+    /// True once the other device has said anything about passwords - i.e. it
+    /// really runs a session with us (and did not merely let the connection in).
+    pub fn answered(&self) -> bool {
+        self.peer_accepts.load(Ordering::SeqCst) != PEER_UNKNOWN
+    }
+
     /// True if the other device closed the connection because we are not paired.
     pub fn was_refused(&self) -> bool {
         matches!(
@@ -164,6 +171,7 @@ impl ClipTx {
     pub fn link(&self) -> ClipLink {
         ClipLink {
             conn: self.conn.clone(),
+            peer_accepts: self.peer_accepts.clone(),
         }
     }
 

@@ -157,6 +157,57 @@ async fn host_that_cannot_store_means_the_joiner_stores_nothing() -> anyhow::Res
     Ok(())
 }
 
+/// A store that takes its time (the joiner's disk is slow).
+struct SlowStore(Store);
+
+impl PairStore for SlowStore {
+    fn save(&self, peer: &Paired) -> anyhow::Result<()> {
+        std::thread::sleep(Duration::from_secs(2));
+        self.0.save(peer)
+    }
+    fn undo(&self, peer: &Paired) {
+        self.0.undo(peer)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_cancelled_before_the_joiner_confirmed_keeps_nothing() -> anyhow::Result<()> {
+    let b = Arc::new(Node::bind(false).await?);
+    let a = Node::bind(false).await?;
+    let addr = b.addr();
+    let host_store = Arc::new(Store::default());
+    let (hb, hs) = (b.clone(), host_store.clone());
+    let host = tokio::spawn(async move {
+        let conn = hb.accept().await.expect("open").accept().await?;
+        hb.pair_host(conn, "777888", "PC", || true, &*hs).await
+    });
+    // The joiner runs on its own task: its slow save blocks that thread only.
+    let joiner = tokio::spawn(async move {
+        let store = SlowStore(Store::default());
+        let r = a.pair_join(addr, "777888", "Mac", &store).await;
+        a.close().await;
+        r
+    });
+    // As soon as the host stored, cancel it (e.g. the user closed the code)
+    // while the joiner is still saving.
+    tokio::time::timeout(LIMIT, async {
+        while host_store.saved.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    host.abort();
+    let _ = host.await;
+    let _ = tokio::time::timeout(LIMIT, joiner).await?;
+    assert_eq!(host_store.saved.lock().unwrap().len(), 1);
+    assert!(
+        host_store.kept().is_empty(),
+        "a cancelled host must take back what the joiner never confirmed"
+    );
+    b.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn no_guess_left_means_no_answer() -> anyhow::Result<()> {
     let b = Node::bind(false).await?;
