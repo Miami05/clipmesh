@@ -29,6 +29,7 @@ const PASSWORD_APPS: [&str; 5] = [
 
 /// The app in front right now (macOS bundle id). `Ok(None)` where this is not
 /// checked (Windows, Linux); `Err(())` if the macOS lookup failed.
+#[allow(clippy::result_unit_err)] // the only failure is cannot tell, nothing to report
 pub fn frontmost_app() -> Result<Option<String>, ()> {
     imp::frontmost_app()
 }
@@ -123,6 +124,7 @@ mod imp {
 
     /// Asks LaunchServices directly: NSWorkspace's frontmostApplication goes stale
     /// in a command-line process that runs no main run loop.
+    #[allow(clippy::result_unit_err)] // the only failure is cannot tell, nothing to report
     pub fn frontmost_app() -> Result<Option<String>, ()> {
         let asn = lsappinfo(&["front"]).ok_or(())?;
         let asn = asn.trim();
@@ -218,6 +220,7 @@ mod imp {
     }
 
     /// Windows password managers mark their copies; no app check needed yet.
+    #[allow(clippy::result_unit_err)] // the only failure is cannot tell, nothing to report
     pub fn frontmost_app() -> Result<Option<String>, ()> {
         Ok(None)
     }
@@ -263,6 +266,7 @@ mod imp {
         None
     }
 
+    #[allow(clippy::result_unit_err)] // the only failure is cannot tell, nothing to report
     pub fn frontmost_app() -> Result<Option<String>, ()> {
         Ok(None)
     }

@@ -15,7 +15,7 @@ use core_net::{Node, Paired};
 use iroh::EndpointId;
 use tokio::net::UdpSocket;
 
-use crate::config;
+use core_app::config;
 
 /// UDP port for "a device is waiting to pair" announcements.
 const BEACON_PORT: u16 = 47823;
@@ -32,14 +32,14 @@ const MAX_FAILED: u32 = 5;
 /// device on the network announcing many identities gets only a few guesses.
 const MAX_DEVICES: usize = 3;
 
-async fn start_node() -> anyhow::Result<(Node, std::path::PathBuf)> {
+async fn start_node() -> anyhow::Result<(Node, std::path::PathBuf, config::Lock)> {
     let dir = config::dir()?;
     // Same device key as sync: two running copies would fight over relay delivery.
-    eprintln!("(stop  clipd sync  on this device while pairing)");
+    let lock = config::lock(&dir)?;
     let node = Node::bind_with(Some(config::device_key(&dir)?), true).await?;
     eprintln!("connecting to the network...");
     node.online().await?;
-    Ok((node, dir))
+    Ok((node, dir, lock))
 }
 
 fn remember(dir: &std::path::Path, peer: &Paired) -> anyhow::Result<()> {
@@ -56,7 +56,7 @@ fn remember(dir: &std::path::Path, peer: &Paired) -> anyhow::Result<()> {
 
 /// Shows a code and waits for another device to type it.
 pub async fn host() -> anyhow::Result<()> {
-    let (node, dir) = start_node().await?;
+    let (node, dir, _lock) = start_node().await?;
     let pin = new_pin()?;
     let mut out = std::io::stdout().lock();
     writeln!(out, "pairing code: {} {}", &pin[..3], &pin[3..])?;
@@ -81,7 +81,7 @@ pub async fn host() -> anyhow::Result<()> {
                 Err(e) => {
                     eprintln!(
                         "pairing attempt failed: {}",
-                        crate::printable(&format!("{e:#}"))
+                        core_app::printable(&format!("{e:#}"))
                     );
                     failed += 1;
                     if failed >= MAX_FAILED {
@@ -116,7 +116,7 @@ pub async fn join(code: Option<EndpointId>, pin: &str) -> anyhow::Result<()> {
             )
         })?),
     };
-    let (node, dir) = start_node().await?;
+    let (node, dir, _lock) = start_node().await?;
     let name = config::device_name();
     let result = match (code, socket) {
         (Some(id), _) => node.pair_join(id, pin, &name).await,
@@ -162,7 +162,7 @@ async fn search_and_join(
             Err(e) => {
                 eprintln!(
                     "could not pair with that device: {}",
-                    crate::printable(&format!("{e:#}"))
+                    core_app::printable(&format!("{e:#}"))
                 );
                 if tried.len() >= MAX_DEVICES {
                     bail!(

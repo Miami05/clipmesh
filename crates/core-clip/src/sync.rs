@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use core_net::{ClipRx, ClipTx, MAX_CLIP};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::{Clipboard, LoopGuard};
@@ -36,6 +36,17 @@ impl Default for SyncOptions {
     }
 }
 
+/// Settings that can change while a session runs (tray app: Pause, the
+/// "Also sync passwords" checkbox).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Control {
+    /// Nothing is sent or applied while paused; copies made meanwhile are not
+    /// sent after resuming.
+    pub paused: bool,
+    /// See [`SyncOptions::passwords`].
+    pub passwords: bool,
+}
+
 /// [`run_sync_with`] with passwords off.
 pub async fn run_sync<C: Clipboard>(
     clip: C,
@@ -61,11 +72,30 @@ struct Secret {
 /// Whatever is on the clipboard when sync starts is NOT sent — only new copies are.
 /// A received password still on the clipboard when this returns is cleared.
 pub async fn run_sync_with<C: Clipboard>(
+    clip: C,
+    tx: ClipTx,
+    rx: ClipRx,
+    opts: SyncOptions,
+) -> anyhow::Result<()> {
+    let (_keep, ctl) = watch::channel(Control {
+        paused: false,
+        passwords: opts.passwords,
+    });
+    run_sync_live(clip, tx, rx, opts, ctl).await
+}
+
+/// Like [`run_sync_with`], but pause and the password setting follow `ctl` live
+/// (`opts.passwords` is ignored). A password setting change is announced to the
+/// peer at once; switching it off clears a received password right away.
+pub async fn run_sync_live<C: Clipboard>(
     mut clip: C,
     mut tx: ClipTx,
     mut rx: ClipRx,
     opts: SyncOptions,
+    mut ctl: watch::Receiver<Control>,
 ) -> anyhow::Result<()> {
+    let mut now_ctl = *ctl.borrow_and_update();
+    let mut ctl_open = true;
     // ClipRx::recv is not cancel-safe, so it gets its own task feeding a channel.
     let (incoming_tx, mut incoming) = mpsc::channel(16);
     let reader = tokio::spawn(async move {
@@ -88,34 +118,75 @@ pub async fn run_sync_with<C: Clipboard>(
     // After sleep/wake, do not fire a burst of missed ticks.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Tell the peer whether it may send us passwords.
-    if let Err(e) = tx.announce(opts.passwords).await {
+    if let Err(e) = tx.announce(now_ctl.passwords).await {
         reader.abort();
         tx.close();
         return Err(e);
     }
+    // The outbox reads the settings live, so a change made while a send is in
+    // progress (e.g. during the flush pause) is honoured at the moment of sending.
     let mut out = Outbox {
         tx: &mut tx,
-        passwords: opts.passwords,
+        live: ctl.clone(),
     };
+    // After a resume, sending waits until the clipboard could be read once, so a
+    // copy made while paused is never taken for a new one.
+    let mut resync = false;
 
     let result = loop {
         let wipe_at = secret.as_ref().map(|s| s.until);
         tokio::select! {
+            changed = ctl.changed(), if ctl_open => {
+                if changed.is_err() {
+                    ctl_open = false; // nobody can change the settings any more
+                    continue;
+                }
+                let new = *ctl.borrow_and_update();
+                if new.passwords != now_ctl.passwords {
+                    // Clear locally first: the announcement may wait on the network.
+                    if !new.passwords {
+                        secret = wipe(&mut clip, &mut guard, secret.take());
+                    }
+                    if let Err(e) = out.tx.announce(new.passwords).await {
+                        break Err(e);
+                    }
+                }
+                if new.paused {
+                    pending = None;
+                }
+                if now_ctl.paused && !new.paused {
+                    // Resuming: what was copied while paused stays here.
+                    resync = !reseed(&mut clip, &mut guard);
+                }
+                now_ctl = new;
+            }
             msg = incoming.recv() => match msg {
+                Some(Ok(Some(_))) if now_ctl.paused => {
+                    eprintln!("paused - ignored a clip from the other device");
+                }
                 Some(Ok(Some(peer))) => {
-                    if peer.sensitive && !opts.passwords {
+                    if peer.sensitive && !out.passwords() {
                         eprintln!(
                             "did not take a password from the other device - start sync with  \
                              --with-passwords  on both devices to allow it"
                         );
                         continue;
                     }
+                    // Just resumed and the clipboard could not be read yet: what is
+                    // there may have been copied while paused, so it is not flushed.
+                    if resync {
+                        resync = !reseed(&mut clip, &mut guard);
+                    }
                     // A local copy made since the last poll must go out first,
                     // or the incoming clip would overwrite it unseen.
-                    if let Err(e) =
+                    if !resync && let Err(e) =
                         send_local_change(&mut clip, &mut guard, &mut pending, &mut out, true).await
                     {
                         break Err(e);
+                    }
+                    // The settings may have changed during the flush.
+                    if out.paused() || (peer.sensitive && !out.passwords()) {
+                        continue;
                     }
                     let written = if peer.sensitive {
                         clip.set_secret(&peer.text)
@@ -159,6 +230,13 @@ pub async fn run_sync_with<C: Clipboard>(
                 secret = wipe(&mut clip, &mut guard, secret.take());
             }
             _ = tick.tick() => {
+                if now_ctl.paused {
+                    continue;
+                }
+                if resync {
+                    resync = !reseed(&mut clip, &mut guard);
+                    continue;
+                }
                 if let Err(e) =
                     send_local_change(&mut clip, &mut guard, &mut pending, &mut out, false).await
                 {
@@ -179,6 +257,22 @@ pub async fn run_sync_with<C: Clipboard>(
     reader.abort();
     tx.close();
     result
+}
+
+/// Records what is on the clipboard now as already seen (after a pause).
+/// False if the clipboard could not be read: try again later, send nothing.
+fn reseed<C: Clipboard>(clip: &mut C, guard: &mut LoopGuard) -> bool {
+    match clip.get_text() {
+        Ok(Some(current)) => {
+            guard.local_change(&current);
+            true
+        }
+        Ok(None) => {
+            guard.reset();
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// Sleeps until `at`; forever if there is nothing to wait for.
@@ -230,10 +324,19 @@ fn wipe<C: Clipboard>(
     }
 }
 
-/// Where local copies go, and whether passwords may go too.
+/// Where local copies go, and the live settings (pause, passwords).
 struct Outbox<'a> {
     tx: &'a mut ClipTx,
-    passwords: bool,
+    live: watch::Receiver<Control>,
+}
+
+impl Outbox<'_> {
+    fn passwords(&self) -> bool {
+        self.live.borrow().passwords
+    }
+    fn paused(&self) -> bool {
+        self.live.borrow().paused
+    }
 }
 
 /// What one look at the local clipboard found.
@@ -280,6 +383,9 @@ async fn send_now(
     guard: &mut LoopGuard,
     out: &mut Outbox<'_>,
 ) -> anyhow::Result<()> {
+    if out.paused() {
+        return Ok(()); // paused meanwhile: not sent, and not marked seen either
+    }
     guard.local_change(text);
     if text.len() > MAX_CLIP {
         eprintln!("skipped a clip larger than 1 MiB");
@@ -297,15 +403,15 @@ async fn sensitive_copy(
     guard: &mut LoopGuard,
     out: &mut Outbox<'_>,
 ) -> anyhow::Result<()> {
-    if !guard.is_new(text) {
+    if !guard.is_new(text) || out.paused() {
         return Ok(());
     }
-    if out.passwords && out.tx.peer_accepts_passwords() {
+    if out.passwords() && out.tx.peer_accepts_passwords() {
         eprintln!("sending a password (cleared on the other device after 30 s)");
         send_now(text, true, guard, out).await
-    } else if out.passwords && !out.tx.peer_answered() {
+    } else if out.passwords() && !out.tx.peer_answered() {
         Ok(()) // look again on the next tick
-    } else if out.passwords {
+    } else if out.passwords() {
         guard.local_change(text);
         eprintln!(
             "did not send a password - the other device does not accept passwords \

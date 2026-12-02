@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use core_clip::sync::{SyncOptions, run_sync, run_sync_with};
+use core_clip::sync::{Control, SyncOptions, run_sync, run_sync_live, run_sync_with};
 use core_clip::{Clipboard, MemClipboard};
 use core_net::Node;
 
@@ -281,6 +281,122 @@ async fn receiver_without_opt_in_never_gets_passwords() -> anyhow::Result<()> {
     clip_a.clone().set_text("x")?;
     assert!(wait_for(&mut clip_b.clone(), "x").await);
 
+    for t in tasks {
+        t.abort();
+    }
+    node_a.close().await;
+    Ok(())
+}
+
+type Ctl = tokio::sync::watch::Sender<Control>;
+
+/// Like `pair_up`, but both sides follow a live control channel.
+async fn pair_live(
+    clip_a: MemClipboard,
+    clip_b: MemClipboard,
+    a: Control,
+    b: Control,
+) -> anyhow::Result<(
+    Vec<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    Node,
+    Ctl,
+    Ctl,
+)> {
+    let opts = SyncOptions {
+        poll: Duration::from_millis(50),
+        passwords: false,
+        secret_ttl: Duration::from_secs(30),
+    };
+    let (a_ctl, a_rx) = tokio::sync::watch::channel(a);
+    let (b_ctl, b_rx) = tokio::sync::watch::channel(b);
+    let node_b = Node::bind(false).await?;
+    let node_a = Node::bind(false).await?;
+    let addr = node_b.addr();
+    let b_task = tokio::spawn(async move {
+        let pending = node_b.accept().await.expect("endpoint is open");
+        let (tx, rx) = pending.clip_channel().await?;
+        run_sync_live(clip_b, tx, rx, opts, b_rx).await
+    });
+    let (tx, rx) = node_a.connect_clip(addr).await?;
+    let a_task = tokio::spawn(run_sync_live(clip_a, tx, rx, opts, a_rx));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    Ok((vec![a_task, b_task], node_a, a_ctl, b_ctl))
+}
+
+#[tokio::test]
+async fn pause_sends_and_applies_nothing() -> anyhow::Result<()> {
+    let clip_a = MemClipboard::default();
+    let clip_b = MemClipboard::default();
+    let paused = Control {
+        paused: true,
+        passwords: false,
+    };
+    let (tasks, node_a, a_ctl, b_ctl) =
+        pair_live(clip_a.clone(), clip_b.clone(), paused, Control::default()).await?;
+
+    // A is paused: its copy does not go out.
+    clip_a.clone().set_text("while-paused")?;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(clip_b.clone().get_text()?, None);
+
+    // A is paused: B's copy is not applied on A.
+    clip_b.clone().set_text("from-b")?;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(clip_a.clone().get_text()?.as_deref(), Some("while-paused"));
+
+    // Resume: the copy made while paused is NOT sent afterwards...
+    a_ctl.send(Control::default())?;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(clip_b.clone().get_text()?.as_deref(), Some("from-b"));
+    // ...but new copies flow again.
+    clip_a.clone().set_text("after")?;
+    assert!(wait_for(&mut clip_b.clone(), "after").await);
+
+    drop(b_ctl);
+    for t in tasks {
+        t.abort();
+    }
+    node_a.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn toggling_passwords_on_reaches_the_peer() -> anyhow::Result<()> {
+    let clip_a = MemClipboard::default();
+    let clip_b = MemClipboard::default();
+    let on = Control {
+        paused: false,
+        passwords: true,
+    };
+    // B starts with passwords off, then switches them on live.
+    let (tasks, node_a, a_ctl, b_ctl) =
+        pair_live(clip_a.clone(), clip_b.clone(), on, Control::default()).await?;
+    b_ctl.send(on)?;
+
+    // B's "yes" reaches A at some point; a password copied before that is
+    // (correctly) not sent, so copy fresh ones until one arrives.
+    clip_a.set_sensitive(true);
+    let mut arrived = None;
+    for i in 0..20 {
+        let pw = format!("hunter2-{i}");
+        clip_a.clone().set_text(&pw)?;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if clip_b.clone().get_text()?.as_deref() == Some(pw.as_str()) {
+            arrived = Some(pw);
+            break;
+        }
+    }
+    assert!(
+        arrived.is_some(),
+        "after B switched passwords on, A must send them"
+    );
+
+    // Switching off on B clears the received password at once.
+    b_ctl.send(Control::default())?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(clip_b.clone().get_text()?, None);
+
+    drop(a_ctl);
     for t in tasks {
         t.abort();
     }
