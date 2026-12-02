@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
+use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{
     ApplicationClose, Connection, ConnectionError, Incoming, RecvStream, SendStream, VarInt,
     presets,
@@ -29,10 +30,15 @@ pub(crate) const CLOSE_OK: u32 = 1;
 const CLOSE_ERROR: u32 = 2;
 /// Close code: the other device is not paired with us.
 pub(crate) const CLOSE_REFUSED: u32 = 3;
+/// Close code: the request cannot be answered now (e.g. a pairing attempt while
+/// no code is shown, or too many attempts at once). Not "unknown device".
+pub(crate) const CLOSE_BUSY: u32 = 4;
 
 /// A local clipmesh peer.
 pub struct Node {
     pub(crate) ep: Endpoint,
+    /// Addresses learnt outside the network lookup (see [`Node::add_addr`]).
+    known: MemoryLookup,
 }
 
 impl Node {
@@ -59,7 +65,11 @@ impl Node {
             .bind()
             .await
             .context("failed to start network endpoint")?;
-        Ok(Node { ep })
+        let known = MemoryLookup::new();
+        ep.address_lookup()
+            .context("failed to start network endpoint")?
+            .add(known.clone());
+        Ok(Node { ep, known })
     }
 
     /// This peer's connection code (its public key).
@@ -82,6 +92,18 @@ impl Node {
         timeout(ONLINE_TIMEOUT, self.ep.online())
             .await
             .map_err(|_| anyhow!("could not reach the network within {ONLINE_TIMEOUT:?}"))
+    }
+
+    /// Remembers where a device can be reached (its direct addresses), for
+    /// later connections by device key alone. Used when the address is known
+    /// from elsewhere, e.g. a pairing by full address or tests without relay.
+    pub fn add_addr(&self, addr: EndpointAddr) {
+        self.known.add_endpoint_info(addr);
+    }
+
+    /// Waits until the peer is reachable through its relay, however long that takes.
+    pub async fn wait_online(&self) {
+        self.ep.online().await
     }
 
     /// Waits for the next incoming connection attempt. `None` means the endpoint shut down.
@@ -107,7 +129,7 @@ impl Node {
     }
 
     /// Shuts the peer down cleanly.
-    pub async fn close(self) {
+    pub async fn close(&self) {
         self.ep.close().await;
     }
 }
@@ -118,6 +140,16 @@ pub struct Pending {
 }
 
 impl Pending {
+    /// Completes the handshake (bounded), whatever the peer asked for. The
+    /// caller then looks at [`Accepted::alpn`] to decide how to answer.
+    pub async fn accept(self) -> anyhow::Result<Accepted> {
+        let conn = timeout(HANDSHAKE_TIMEOUT, self.incoming)
+            .await
+            .map_err(|_| anyhow!("handshake timed out after {HANDSHAKE_TIMEOUT:?}"))?
+            .context("incoming connection failed")?;
+        Ok(Accepted { conn })
+    }
+
     /// Completes the handshake (bounded) and waits for the text stream.
     ///
     /// Only the handshake has a deadline: QUIC announces a stream on its first write,
@@ -133,6 +165,30 @@ impl Pending {
         }
         let recv = conn.accept_uni().await.context("peer opened no stream")?;
         Ok(LineReceiver { conn, recv })
+    }
+}
+
+/// An incoming connection whose handshake is done; nothing was exchanged yet.
+pub struct Accepted {
+    pub(crate) conn: Connection,
+}
+
+impl Accepted {
+    /// The protocol the peer asked for ([`ALPN`], [`crate::CLIP_ALPN`] or
+    /// [`crate::PAIR_ALPN`]).
+    pub fn alpn(&self) -> &[u8] {
+        self.conn.alpn()
+    }
+
+    /// The peer's device key.
+    pub fn remote_id(&self) -> EndpointId {
+        self.conn.remote_id()
+    }
+
+    /// Turns the connection away without calling the peer unknown: "not now".
+    pub fn turn_away(self, why: &str) {
+        self.conn
+            .close(VarInt::from_u32(CLOSE_BUSY), why.as_bytes());
     }
 }
 

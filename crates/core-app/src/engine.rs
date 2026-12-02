@@ -1,17 +1,27 @@
 //! The sync engine: keeps the clipboard in sync with paired devices, one at a
-//! time; unknown devices are refused. Used by the `clipd` CLI and the tray app.
+//! time; unknown devices are refused. Pairing runs inside it too, on the same
+//! device key and network endpoint, so sync keeps going while a new device is
+//! paired. Used by the `clipd` CLI and the tray app.
+//!
+//! [`start`] takes the device lock, then runs the engine on a thread of its
+//! own; the returned [`EngineHandle`] drives it (pause, passwords, pairing,
+//! forget, shutdown) and a status watch reports what it is doing.
 
 use std::collections::BTreeSet;
-use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::{anyhow, bail};
+use core_clip::Clipboard;
 use core_clip::sync::{Control, DEFAULT_POLL, SyncOptions, run_sync_live};
-use core_net::{ClipRx, ClipTx, Node};
-use iroh::EndpointId;
-use tokio::sync::watch;
+use core_crypto::pairing::{is_pin, new_pin};
+use core_net::{Accepted, CLIP_ALPN, ClipRx, ClipTx, Node, PAIR_ALPN, Paired};
+use iroh::{EndpointAddr, EndpointId};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::clipboard::SystemClipboard;
+use crate::pair::{self, JoinTarget};
 use crate::{config, printable};
 
 /// What the engine is doing right now.
@@ -23,6 +33,46 @@ pub struct Status {
     pub connected_id: Option<EndpointId>,
     /// Every paired device, then every unpaired clipmesh device nearby.
     pub devices: Vec<DeviceStatus>,
+    /// Pause is on: nothing is sent or applied.
+    pub paused: bool,
+    /// "Also sync passwords" is on.
+    pub passwords: bool,
+    /// Where the engine is in its life.
+    pub phase: Phase,
+    /// The pairing in progress or just finished.
+    pub pairing: PairingState,
+}
+
+/// Where the engine is in its life.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Phase {
+    /// Starting the network endpoint.
+    #[default]
+    Starting,
+    /// Running, but the relay network is not reachable (yet): only devices on
+    /// this network can connect.
+    Offline,
+    /// Running and reachable through the relay network.
+    Online,
+    /// Stopped by [`EngineHandle::shutdown`] (or all handles dropped).
+    Stopped,
+    /// Stopped because of an error.
+    Failed(String),
+}
+
+/// The pairing in progress or just finished.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PairingState {
+    #[default]
+    Idle,
+    /// A code is shown; waiting for the other device to type it.
+    Waiting,
+    /// Typing a code shown on another device.
+    Joining,
+    /// Paired with this device (its name).
+    Paired(String),
+    /// The last pairing failed (why).
+    Failed(String),
 }
 
 /// Where a device is, as far as this one can tell.
@@ -45,6 +95,648 @@ pub struct DeviceStatus {
     /// The paired name, or a short form of the key for unpaired devices.
     pub name: String,
     pub state: DeviceState,
+}
+
+/// How an engine runs.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// This device's name as shown to others.
+    pub name: String,
+    /// `None`: "Also sync passwords" comes from the settings file, and
+    /// [`EngineHandle::set_passwords`] saves it there (the app). `Some`: fixed
+    /// start value that is never read from or written to the file
+    /// (`clipd sync [--with-passwords]`).
+    pub passwords: Option<bool>,
+    /// Keep the clipboard in sync. `false`: pairing only (`clipd pair`), the
+    /// clipboard is not touched.
+    pub sync: bool,
+    /// Use the relay network (off in tests: direct connections only).
+    pub relay: bool,
+    /// Announce this device on the local network and look for others (mDNS).
+    pub discovery: bool,
+    /// UDP port of the pairing announcement; `None` = no announcements and no
+    /// network search (tests).
+    pub beacon: Option<u16>,
+    /// How long a shown code stays valid.
+    pub host_window: Duration,
+    /// How often the clipboard is checked.
+    pub poll: Duration,
+}
+
+impl Options {
+    /// The tray app: everything on, passwords setting from the file.
+    pub fn app() -> Self {
+        Self {
+            name: config::device_name(),
+            passwords: None,
+            sync: true,
+            relay: true,
+            discovery: true,
+            beacon: Some(pair::BEACON_PORT),
+            host_window: pair::HOST_WINDOW,
+            poll: DEFAULT_POLL,
+        }
+    }
+
+    /// `clipd sync [--with-passwords]`.
+    pub fn sync_cli(passwords: bool) -> Self {
+        Self {
+            passwords: Some(passwords),
+            ..Self::app()
+        }
+    }
+
+    /// `clipd pair`: no clipboard, no device list.
+    pub fn pairing_only() -> Self {
+        Self {
+            passwords: Some(false),
+            sync: false,
+            discovery: false,
+            ..Self::app()
+        }
+    }
+}
+
+/// A clipboard the engine can use: also clears a received password that is
+/// still on it when the engine stops in the middle of a session.
+pub trait EngineClipboard: Clipboard {
+    /// Clears a received password if it is still on the clipboard.
+    fn wipe_secret(&mut self);
+}
+
+impl EngineClipboard for SystemClipboard {
+    fn wipe_secret(&mut self) {
+        SystemClipboard::wipe_secret(self)
+    }
+}
+
+/// A code shown on this device, and the pairing it waits for.
+pub struct HostPairing {
+    /// The 6 digits to type on the other device.
+    pub pin: String,
+    /// This device's connection code (needed by the other device when it is
+    /// not on the same network).
+    pub code: EndpointId,
+    /// The outcome: the device that paired, or why it did not work.
+    pub result: oneshot::Receiver<anyhow::Result<Paired>>,
+}
+
+enum Cmd {
+    Host(oneshot::Sender<anyhow::Result<HostPairing>>),
+    Join(JoinTarget, String, oneshot::Sender<anyhow::Result<Paired>>),
+    CancelPairing,
+    Addr(oneshot::Sender<EndpointAddr>),
+    AddAddr(EndpointAddr),
+}
+
+/// State shared by the handle and the engine thread.
+struct Shared {
+    dir: PathBuf,
+    opts: Options,
+    ctl: watch::Sender<Control>,
+    status: watch::Sender<Status>,
+    /// Bumped whenever the paired list changes (pairing, forget).
+    paired_rev: watch::Sender<u64>,
+}
+
+struct Inner {
+    shared: Arc<Shared>,
+    cmd: mpsc::UnboundedSender<Cmd>,
+    stop: watch::Sender<bool>,
+    done: watch::Receiver<Option<Result<(), String>>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// Drives a running engine. Cheap to clone; when the last clone is dropped the
+/// engine stops (like [`EngineHandle::shutdown`], without waiting).
+#[derive(Clone)]
+pub struct EngineHandle {
+    inner: Arc<Inner>,
+}
+
+/// Starts the engine with the system clipboard. Fails at once (with "already
+/// running") if another clipmesh holds this device's lock.
+pub fn start(
+    dir: PathBuf,
+    opts: Options,
+) -> anyhow::Result<(EngineHandle, watch::Receiver<Status>)> {
+    start_with(dir, opts, SystemClipboard::open)
+}
+
+/// Like [`start`], with any clipboard (`open` runs on the engine thread).
+pub fn start_with<C, F>(
+    dir: PathBuf,
+    opts: Options,
+    open: F,
+) -> anyhow::Result<(EngineHandle, watch::Receiver<Status>)>
+where
+    C: EngineClipboard + 'static,
+    F: FnOnce() -> anyhow::Result<C> + Send + 'static,
+{
+    let lock = config::lock(&dir)?;
+    let passwords = match opts.passwords {
+        Some(on) => on,
+        None => config::Settings::load(&dir)?.passwords,
+    };
+    let (ctl, _) = watch::channel(Control {
+        passwords,
+        ..Control::default()
+    });
+    let (status, status_rx) = watch::channel(Status {
+        passwords,
+        ..Status::default()
+    });
+    let (paired_rev, _) = watch::channel(0);
+    let shared = Arc::new(Shared {
+        dir,
+        opts,
+        ctl,
+        status,
+        paired_rev,
+    });
+    let (cmd, cmd_rx) = mpsc::unbounded_channel();
+    let (stop, stop_rx) = watch::channel(false);
+    let (done_tx, done) = watch::channel(None);
+    let engine_shared = shared.clone();
+    let thread = std::thread::Builder::new()
+        .name("clipmesh-engine".into())
+        .spawn(move || {
+            let result = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => {
+                    let r = rt.block_on(run(&engine_shared, open, cmd_rx, stop_rx));
+                    rt.shutdown_timeout(Duration::from_secs(1));
+                    r
+                }
+                Err(e) => Err(anyhow!("cannot start the engine: {e}")),
+            };
+            let phase = match &result {
+                Ok(()) => Phase::Stopped,
+                Err(e) => Phase::Failed(format!("{e:#}")),
+            };
+            engine_shared.status.send_modify(|s| {
+                s.phase = phase;
+                s.connected = None;
+                s.connected_id = None;
+            });
+            // Free the device for the next start before saying "done".
+            drop(lock);
+            let _ = done_tx.send(Some(result.map_err(|e| format!("{e:#}"))));
+        })?;
+    let handle = EngineHandle {
+        inner: Arc::new(Inner {
+            shared,
+            cmd,
+            stop,
+            done,
+            thread: Mutex::new(Some(thread)),
+        }),
+    };
+    Ok((handle, status_rx))
+}
+
+impl EngineHandle {
+    fn shared(&self) -> &Shared {
+        &self.inner.shared
+    }
+
+    fn send(&self, cmd: Cmd) -> anyhow::Result<()> {
+        self.inner
+            .cmd
+            .send(cmd)
+            .map_err(|_| anyhow!("clipmesh has stopped"))
+    }
+
+    /// The latest status.
+    pub fn status(&self) -> Status {
+        self.shared().status.borrow().clone()
+    }
+
+    /// A fresh receiver for status changes.
+    pub fn subscribe(&self) -> watch::Receiver<Status> {
+        self.shared().status.subscribe()
+    }
+
+    /// Pause on: nothing is sent or applied, in either direction; copies made
+    /// meanwhile are not sent after resuming.
+    pub fn pause(&self, on: bool) {
+        self.shared().ctl.send_modify(|c| c.set_paused(on));
+        self.shared().status.send_modify(|s| s.paused = on);
+    }
+
+    /// "Also sync passwords". The peer learns it at once; off clears a received
+    /// password right away. Saved for the next start (app mode, see
+    /// [`Options::passwords`]).
+    pub fn set_passwords(&self, on: bool) -> anyhow::Result<()> {
+        if self.shared().opts.passwords.is_none() {
+            config::Settings { passwords: on }.save(&self.shared().dir)?;
+        }
+        self.shared().ctl.send_modify(|c| c.passwords = on);
+        self.shared().status.send_modify(|s| s.passwords = on);
+        Ok(())
+    }
+
+    /// Removes a paired device: it can no longer connect, and a session with
+    /// it ends within a few seconds. `false` if it was not paired.
+    pub fn forget(&self, id: EndpointId) -> anyhow::Result<bool> {
+        let removed = config::Paired::update(&self.shared().dir, |list| {
+            let n = list.remove(&id.to_string());
+            (n > 0, n > 0)
+        })?;
+        if removed {
+            self.shared().paired_rev.send_modify(|r| *r += 1);
+        }
+        Ok(removed)
+    }
+
+    /// Shows a new code: returns it at once; [`HostPairing::result`] tells how
+    /// it ended. Replaces a pairing already in progress.
+    pub async fn pair_host(&self) -> anyhow::Result<HostPairing> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Cmd::Host(tx))?;
+        rx.await.map_err(|_| anyhow!("clipmesh has stopped"))?
+    }
+
+    /// Types `pin` (shown on the other device). Replaces a pairing already in
+    /// progress.
+    pub async fn pair_join(&self, target: JoinTarget, pin: &str) -> anyhow::Result<Paired> {
+        if !is_pin(pin) {
+            bail!("the pairing code is 6 digits, e.g. 482913");
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(Cmd::Join(target, pin.to_owned(), tx))?;
+        rx.await
+            .map_err(|_| anyhow!("pairing was cancelled or clipmesh stopped"))?
+    }
+
+    /// Stops a pairing in progress (the shown code becomes invalid).
+    pub fn cancel_pairing(&self) {
+        let _ = self.send(Cmd::CancelPairing);
+    }
+
+    /// This device's full address (key plus current direct addresses).
+    pub async fn endpoint_addr(&self) -> anyhow::Result<EndpointAddr> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Cmd::Addr(tx))?;
+        rx.await.map_err(|_| anyhow!("clipmesh has stopped"))
+    }
+
+    /// Remembers where a device can be reached, for when the network lookup
+    /// cannot find it (no relay, e.g. tests).
+    pub fn add_addr(&self, addr: EndpointAddr) {
+        let _ = self.send(Cmd::AddAddr(addr));
+    }
+
+    /// Waits until the engine has stopped, and says how.
+    pub async fn stopped(&self) -> Result<(), String> {
+        let mut done = self.inner.done.clone();
+        loop {
+            if let Some(r) = done.borrow_and_update().clone() {
+                return r;
+            }
+            if done.changed().await.is_err() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Stops the engine and waits for it (async form of [`Self::shutdown`]).
+    pub async fn stop(&self) -> Result<(), String> {
+        let _ = self.inner.stop.send(true);
+        let r = self.stopped().await;
+        self.join_thread();
+        r
+    }
+
+    /// Stops the engine: a received password still on the clipboard is cleared
+    /// first, then connections are closed so the other side notices at once.
+    /// Blocks until done or `limit` has passed (`Err` then). Safe to call more
+    /// than once.
+    pub fn shutdown(&self, limit: Duration) -> anyhow::Result<()> {
+        let _ = self.inner.stop.send(true);
+        let end = std::time::Instant::now() + limit;
+        while self.inner.done.borrow().is_none() {
+            if std::time::Instant::now() >= end {
+                bail!("clipmesh did not stop within {limit:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.join_thread();
+        Ok(())
+    }
+
+    fn join_thread(&self) {
+        let thread = self
+            .inner
+            .thread
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(t) = thread {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+/// Resolves once `stop` turns true (or its sender is gone).
+async fn stop_requested(stop: &mut watch::Receiver<bool>) {
+    while !*stop.borrow_and_update() {
+        if stop.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The engine itself, on its own thread.
+async fn run<C: EngineClipboard, F: FnOnce() -> anyhow::Result<C>>(
+    shared: &Arc<Shared>,
+    open: F,
+    cmds: mpsc::UnboundedReceiver<Cmd>,
+    mut stop: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let dir = &shared.dir;
+    let opts = &shared.opts;
+    let key = config::device_key(dir)?;
+    let node = tokio::select! {
+        n = Node::bind_with(Some(key), opts.relay) => Arc::new(n?),
+        _ = stop_requested(&mut stop) => return Ok(()),
+    };
+    // One clipboard handle for the whole run: on Linux/X11, dropping it can erase
+    // a clip we just received.
+    let mut clip = if opts.sync { Some(open()?) } else { None };
+    shared.status.send_modify(|s| s.phase = Phase::Offline);
+
+    // Announce this device on the local network and watch for the others. Not
+    // fatal: on a network without multicast nobody is "nearby", sync still works.
+    let nearby = if opts.discovery {
+        match node.nearby(true) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                eprintln!("{e:#} - devices nearby will not be shown");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let seen = nearby
+        .as_ref()
+        .map(|n| n.watch())
+        .unwrap_or_else(|| watch::channel(BTreeSet::new()).1);
+
+    let (clip_in_tx, clip_in) = mpsc::channel(8);
+    let host_inbox: HostInbox = Arc::new(Mutex::new(None));
+    let acceptor = tokio::spawn(accept_loop(
+        node.clone(),
+        opts.sync.then_some(clip_in_tx),
+        host_inbox.clone(),
+    ));
+    let mut pairing = Pairing::default();
+
+    let sync = async {
+        match clip.as_mut() {
+            Some(clip) => serve(&node, shared, clip, clip_in).await,
+            None => std::future::pending().await,
+        }
+    };
+    let result = tokio::select! {
+        r = sync => r,
+        _ = track_devices(dir, seen, &shared.status), if opts.sync => Ok(()),
+        _ = commands(&node, shared, cmds, &host_inbox, &mut pairing) => Ok(()),
+        _ = watch_online(&node, shared, opts.relay) => Ok(()),
+        // Stop (Ctrl+C, Quit, logout, sleep): close connections properly so the
+        // other side notices at once.
+        _ = stop_requested(&mut stop) => Ok(()),
+    };
+    // Stopping must not leave a received password behind: first thing.
+    if let Some(clip) = clip.as_mut() {
+        clip.wipe_secret();
+    }
+    shared.status.send_modify(|s| {
+        s.connected = None;
+        s.connected_id = None;
+    });
+    pairing.cancel();
+    acceptor.abort();
+    drop(nearby);
+    let _ = tokio::time::timeout(Duration::from_secs(3), node.close()).await;
+    result
+}
+
+/// Marks the engine online once the relay network answers.
+async fn watch_online(node: &Node, shared: &Shared, relay: bool) {
+    if relay {
+        eprintln!("connecting to the network...");
+        if node.online().await.is_err() {
+            eprintln!(
+                "the relay network is not reachable - only devices on this network can connect"
+            );
+            node.wait_online().await;
+        }
+        shared.status.send_modify(|s| s.phase = Phase::Online);
+    }
+    std::future::pending().await
+}
+
+/// Where incoming pairing attempts go while a code is shown.
+type HostInbox = Arc<Mutex<Option<mpsc::Sender<Accepted>>>>;
+
+/// Handshakes running at once in the accept loop.
+const MAX_HANDSHAKES: usize = 16;
+
+/// Takes every incoming connection, completes the handshakes side by side
+/// (bounded) and hands each to whoever answers its protocol: sync, or the
+/// pairing in progress. Runs for the whole life of the engine, so pairing works
+/// during a live sync session too.
+async fn accept_loop(node: Arc<Node>, clips: Option<mpsc::Sender<Accepted>>, host: HostInbox) {
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_HANDSHAKES));
+    while let Some(pending) = node.accept().await {
+        // Too many handshakes at once: dropping it refuses the connection.
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let (clips, host) = (clips.clone(), host.clone());
+        tokio::spawn(async move {
+            let _slot = slot;
+            let Ok(conn) = pending.accept().await else {
+                return;
+            };
+            if conn.alpn() == CLIP_ALPN {
+                match clips {
+                    Some(clips) => {
+                        if let Err(e) = clips.try_send(conn) {
+                            e.into_inner().turn_away("busy");
+                        }
+                    }
+                    None => conn.turn_away("not syncing"),
+                }
+            } else if conn.alpn() == PAIR_ALPN {
+                let inbox = host.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                match inbox {
+                    Some(inbox) => {
+                        if let Err(e) = inbox.try_send(conn) {
+                            e.into_inner().turn_away("busy");
+                        }
+                    }
+                    None => conn.turn_away("no pairing code is shown"),
+                }
+            } else {
+                conn.turn_away("not supported");
+            }
+        });
+    }
+}
+
+/// The pairing in progress (at most one).
+#[derive(Default)]
+struct Pairing {
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Pairing {
+    fn cancel(&mut self) {
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+    }
+}
+
+/// Answers the handle's commands until every handle is gone.
+async fn commands(
+    node: &Arc<Node>,
+    shared: &Arc<Shared>,
+    mut cmds: mpsc::UnboundedReceiver<Cmd>,
+    host_inbox: &HostInbox,
+    pairing: &mut Pairing,
+) {
+    let dir = &shared.dir;
+    let opts = &shared.opts;
+    while let Some(cmd) = cmds.recv().await {
+        match cmd {
+            Cmd::Addr(reply) => {
+                let _ = reply.send(node.addr());
+            }
+            Cmd::AddAddr(addr) => node.add_addr(addr),
+            Cmd::CancelPairing => {
+                pairing.cancel();
+                *host_inbox.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                shared
+                    .status
+                    .send_if_modified(|s| set_pairing(s, PairingState::Idle));
+            }
+            Cmd::Host(reply) => {
+                pairing.cancel();
+                let pin = match new_pin() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        continue;
+                    }
+                };
+                let (inbox_tx, inbox) = mpsc::channel(MAX_HANDSHAKES);
+                *host_inbox.lock().unwrap_or_else(|p| p.into_inner()) = Some(inbox_tx.clone());
+                let (result_tx, result) = oneshot::channel();
+                let _ = reply.send(Ok(HostPairing {
+                    pin: pin.clone(),
+                    code: node.endpoint_id(),
+                    result,
+                }));
+                shared
+                    .status
+                    .send_modify(|s| s.pairing = PairingState::Waiting);
+                let beacon = opts
+                    .beacon
+                    .map(|port| tokio::spawn(pair::announce(node.endpoint_id(), port)));
+                let task = pair::host(
+                    node.clone(),
+                    dir.clone(),
+                    opts.name.clone(),
+                    pin,
+                    inbox,
+                    opts.host_window,
+                );
+                let (shared, host_inbox) = (shared.clone(), host_inbox.clone());
+                pairing.task = Some(tokio::spawn(async move {
+                    // Stops the announcements and the inbox however this ends
+                    // (also when cancelled).
+                    let _cleanup = HostCleanup {
+                        beacon,
+                        inbox: host_inbox,
+                        mine: inbox_tx,
+                    };
+                    let r = task.await;
+                    finish_pairing(&shared, &r);
+                    let _ = result_tx.send(r);
+                }));
+            }
+            Cmd::Join(target, pin, reply) => {
+                pairing.cancel();
+                *host_inbox.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                shared
+                    .status
+                    .send_modify(|s| s.pairing = PairingState::Joining);
+                let (node, shared) = (node.clone(), shared.clone());
+                pairing.task = Some(tokio::spawn(async move {
+                    let r = pair::join(
+                        &node,
+                        &shared.dir,
+                        &shared.opts.name,
+                        target,
+                        &pin,
+                        shared.opts.beacon,
+                    )
+                    .await;
+                    finish_pairing(&shared, &r);
+                    let _ = reply.send(r);
+                }));
+            }
+        }
+    }
+}
+
+fn set_pairing(s: &mut Status, p: PairingState) -> bool {
+    let changed = s.pairing != p;
+    s.pairing = p;
+    changed
+}
+
+fn finish_pairing(shared: &Shared, r: &anyhow::Result<Paired>) {
+    let state = match r {
+        Ok(peer) => {
+            shared.paired_rev.send_modify(|n| *n += 1);
+            PairingState::Paired(peer.name.clone())
+        }
+        Err(e) => PairingState::Failed(format!("{e:#}")),
+    };
+    shared.status.send_modify(|s| s.pairing = state);
+}
+
+struct HostCleanup {
+    beacon: Option<tokio::task::JoinHandle<()>>,
+    inbox: HostInbox,
+    mine: mpsc::Sender<Accepted>,
+}
+
+impl Drop for HostCleanup {
+    fn drop(&mut self) {
+        if let Some(b) = self.beacon.take() {
+            b.abort();
+        }
+        let mut slot = self.inbox.lock().unwrap_or_else(|p| p.into_inner());
+        // Only our own inbox: a newer pairing may have replaced it already.
+        if slot.as_ref().is_some_and(|s| s.same_channel(&self.mine)) {
+            *slot = None;
+        }
+    }
 }
 
 /// Builds the device list: paired devices first (in pairing order), then
@@ -116,76 +808,28 @@ async fn track_devices(
     }
 }
 
-/// Runs sync until `stop` resolves (or the network endpoint closes).
-///
-/// Takes the device lock first: a second copy (another `clipd sync`, `clipd pair`
-/// or the tray app) on this device fails with "already running". Pause and the
-/// password setting follow `ctl` live. On the way out a received password still
-/// on the clipboard is cleared.
-pub async fn run(
-    dir: &Path,
-    ctl: watch::Receiver<Control>,
-    status: watch::Sender<Status>,
-    stop: impl Future<Output = ()>,
+/// Pause before dialling the paired devices again.
+const REDIAL: Duration = Duration::from_secs(5);
+
+async fn serve<C: EngineClipboard>(
+    node: &Node,
+    shared: &Shared,
+    clip: &mut C,
+    mut incoming: mpsc::Receiver<Accepted>,
 ) -> anyhow::Result<()> {
-    let _lock = config::lock(dir)?;
-    let node = Node::bind_with(Some(config::device_key(dir)?), true).await?;
-    eprintln!("connecting to the network...");
-    node.online().await?;
-    // Announce this device on the local network and watch for the others. Not
-    // fatal: on a network without multicast nobody is "nearby", sync still works.
-    let nearby = match node.nearby(true) {
-        Ok(n) => Some(n),
-        Err(e) => {
-            eprintln!("{e:#} - devices nearby will not be shown");
-            None
-        }
-    };
-    let seen = nearby
-        .as_ref()
-        .map(|n| n.watch())
-        .unwrap_or_else(|| watch::channel(BTreeSet::new()).1);
-    // One clipboard handle for the whole run: on Linux/X11, dropping it can erase
-    // a clip we just received.
-    let mut clip = SystemClipboard::open()?;
+    let dir = &shared.dir;
+    let status = &shared.status;
     let opts = SyncOptions {
-        poll: DEFAULT_POLL,
+        poll: shared.opts.poll,
         ..SyncOptions::default()
     };
-    let result = tokio::select! {
-        r = serve(&node, dir, &mut clip, opts, &ctl, &status) => r,
-        _ = track_devices(dir, seen, &status) => Ok(()),
-        // Stop (Ctrl+C, Quit): close connections properly so the other side
-        // notices at once.
-        _ = stop => Ok(()),
-    };
-    // Stopping must not leave a received password behind.
-    clip.wipe_secret();
-    status.send_modify(|s| {
-        s.connected = None;
-        s.connected_id = None;
-    });
-    drop(nearby);
-    node.close().await;
-    result
-}
-
-/// Pause before dialling the paired devices again.
-const REDIAL: std::time::Duration = std::time::Duration::from_secs(5);
-
-async fn serve(
-    node: &Node,
-    dir: &std::path::Path,
-    clip: &mut SystemClipboard,
-    opts: SyncOptions,
-    ctl: &watch::Receiver<Control>,
-    status: &watch::Sender<Status>,
-) -> anyhow::Result<()> {
+    let mut paired_rev = shared.paired_rev.subscribe();
     let me = node.endpoint_id();
     let mut round = 0usize;
-    loop {
+    'rounds: loop {
         // Re-read the list every time: a device removed with  clipd forget  (or
         // newly paired) counts at once, without restarting sync.
+        paired_rev.borrow_and_update();
         let paired = config::Paired::load(dir)?;
         // Of two paired devices, the one with the smaller key dials and the other
         // waits, so they never open two connections to each other.
@@ -202,15 +846,17 @@ async fn serve(
             let mut dialing = std::pin::pin!(dial_any(node, &dial, round));
             loop {
                 tokio::select! {
-                    pending = node.accept() => {
-                        let Some(pending) = pending else { return Ok(()) };
+                    conn = incoming.recv() => {
+                        let Some(conn) = conn else { return Ok(()) };
                         let fresh = config::Paired::load(dir)?;
-                        match pending.clip_channel_from(|id| fresh.contains(id)).await {
+                        match conn.clip_channel_from(|id| fresh.contains(id)).await {
                             Ok(ch) => break ch,
                             Err(e) => eprintln!("{}", printable(&format!("{e:#}"))),
                         }
                     }
                     ch = &mut dialing => break ch,
+                    // Paired list changed (a new device to dial): start over.
+                    _ = paired_rev.changed() => continue 'rounds,
                 }
             }
         };
@@ -230,7 +876,7 @@ async fn serve(
             s.connected_id = Some(peer_id);
         });
         let result = tokio::select! {
-            r = run_sync_live(&mut *clip, tx, rx, opts, ctl.clone()) => r,
+            r = run_sync_live(&mut *clip, tx, rx, opts, shared.ctl.subscribe()) => r,
             _ = forgotten(dir, peer_id) => {
                 eprintln!("{peer} was removed from the paired devices - stopped syncing with it");
                 Ok(())
@@ -245,18 +891,18 @@ async fn serve(
         match result {
             Ok(()) => eprintln!("stopped syncing with {peer}"),
             Err(_) if link.was_refused() => {
-                eprintln!("{peer} does not know this device any more - pair again with  clipd pair")
+                eprintln!("{peer} does not know this device any more - pair again")
             }
             Err(e) => eprintln!("lost {peer}: {}", printable(&format!("{e:#}"))),
         }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
-/// Resolves once `id` is no longer in the paired list (checked every 2 s).
-async fn forgotten(dir: &std::path::Path, id: EndpointId) {
+/// Resolves once `id` is no longer in the paired list (checked every second).
+async fn forgotten(dir: &Path, id: EndpointId) {
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         if config::Paired::load(dir).is_ok_and(|p| !p.contains(&id)) {
             return;
         }

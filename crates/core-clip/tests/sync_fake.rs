@@ -329,7 +329,7 @@ async fn pause_sends_and_applies_nothing() -> anyhow::Result<()> {
     let clip_b = MemClipboard::default();
     let paused = Control {
         paused: true,
-        passwords: false,
+        ..Control::default()
     };
     let (tasks, node_a, a_ctl, b_ctl) =
         pair_live(clip_a.clone(), clip_b.clone(), paused, Control::default()).await?;
@@ -360,13 +360,47 @@ async fn pause_sends_and_applies_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A pause and resume the loop never saw separately (both happened before it
+/// looked) still keep the copy made in between at home.
+#[tokio::test]
+async fn pause_and_resume_between_two_looks_still_counts() -> anyhow::Result<()> {
+    let clip_a = MemClipboard::default();
+    let clip_b = MemClipboard::default();
+    let (tasks, node_a, a_ctl, b_ctl) = pair_live(
+        clip_a.clone(),
+        clip_b.clone(),
+        Control::default(),
+        Control::default(),
+    )
+    .await?;
+    // No await in between: on this single-threaded test runtime the sync loop
+    // cannot run, so it only ever sees the final value (resumed, one pause more).
+    a_ctl.send_modify(|c| c.set_paused(true));
+    clip_a.clone().set_text("copied-while-paused")?;
+    a_ctl.send_modify(|c| c.set_paused(false));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        clip_b.clone().get_text()?,
+        None,
+        "the copy made while paused must stay here"
+    );
+    clip_a.clone().set_text("after")?;
+    assert!(wait_for(&mut clip_b.clone(), "after").await);
+    drop(b_ctl);
+    for t in tasks {
+        t.abort();
+    }
+    node_a.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn toggling_passwords_on_reaches_the_peer() -> anyhow::Result<()> {
     let clip_a = MemClipboard::default();
     let clip_b = MemClipboard::default();
     let on = Control {
-        paused: false,
         passwords: true,
+        ..Control::default()
     };
     // B starts with passwords off, then switches them on live.
     let (tasks, node_a, a_ctl, b_ctl) =

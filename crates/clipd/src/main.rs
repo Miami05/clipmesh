@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use core_app::clipboard::SystemClipboard;
 use core_app::{config, engine, printable};
 use core_clip::Clipboard;
-use core_clip::sync::{Control, DEFAULT_POLL};
+use core_clip::sync::DEFAULT_POLL;
 use core_net::{LineReceiver, Node};
 use iroh::EndpointId;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -213,18 +213,17 @@ async fn sync(passwords: bool) -> anyhow::Result<()> {
     }
     let names: Vec<String> = paired.devices.iter().map(|d| printable(&d.name)).collect();
     eprintln!("waiting for {} (Ctrl+C to stop)", names.join(", "));
-    let (_ctl_tx, ctl) = tokio::sync::watch::channel(Control {
-        paused: false,
-        passwords,
-    });
-    let (status, status_rx) = tokio::sync::watch::channel(engine::Status::default());
+    // A fixed password setting: the app's saved choice is neither read nor
+    // changed by the CLI.
+    let (handle, status_rx) = engine::start(dir, engine::Options::sync_cli(passwords))?;
     let report = tokio::spawn(report_devices(status_rx));
-    let result = engine::run(&dir, ctl, status, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = handle.stopped() => {}
+    }
+    let result = handle.stop().await;
     report.abort();
-    result
+    result.map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Prints the device list whenever someone appears, leaves, connects or

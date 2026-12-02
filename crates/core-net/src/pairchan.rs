@@ -1,12 +1,22 @@
 //! Pairing channel: two devices check they typed the same 6-digit code (SPAKE2 in
-//! `core-crypto`) and swap device names. Afterwards each stores the other as trusted.
+//! `core-crypto`), swap device names, and store each other as trusted only once
+//! the other side said it stored too.
 //!
 //! Order (J = joining device, H = device showing the code):
 //! 1. both send their SPAKE2 message and read the other's
 //! 2. J sends its confirmation; H checks it (wrong → H sends `wrong-code`, ends)
-//! 3. H sends its confirmation; J checks it
-//! 4. J sends its name, H reads it, H sends its name, J reads it
-//! 5. J closes; H waits for that close
+//! 3. H sends its confirmation and its name; J checks the confirmation
+//! 4. J sends its name
+//! 5. H stores J, then sends `saved` (or `failed`)
+//! 6. J stores H only after H's `saved`, then sends `saved` (or `failed`)
+//! 7. H closes; if J's `saved` never came, H takes its entry back
+//!
+//! One case is left, as in any two-party handshake: J stored, but its last
+//! `saved` was lost on the way. Then only J lists H, and their sync is refused
+//! ("pair again"). Never the reverse: a device trusted although the other side
+//! never got that far.
+//!
+//! `/1`: steps 5–7 are new (`/0` stored on both sides without asking).
 
 use std::time::Duration;
 
@@ -17,18 +27,25 @@ use iroh::{EndpointAddr, EndpointId};
 use tokio::time::timeout;
 
 use crate::frame;
-use crate::node::{CLOSE_OK, Node, Pending};
+use crate::node::{Accepted, CLOSE_OK, Node};
 
 /// Application protocol identifier for pairing.
-pub const PAIR_ALPN: &[u8] = b"clipmesh/pair/0";
+pub const PAIR_ALPN: &[u8] = b"clipmesh/pair/1";
 
 /// Max time for one whole pairing exchange.
 pub const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Max time from the handshake until the joiner's confirmation (its one guess
+/// at the code) has arrived. An attempt that stalls before that has not guessed:
+/// it is dropped after this time and costs nothing.
+pub const GUESS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Longest device name kept (in characters).
 pub const MAX_NAME: usize = 64;
 
 const WRONG_CODE: &str = "wrong-code";
+const SAVED: &str = "saved";
+const FAILED: &str = "failed";
 
 /// The device on the other end of a successful pairing.
 #[derive(Debug, Clone)]
@@ -39,13 +56,26 @@ pub struct Paired {
     pub name: String,
 }
 
+/// Where a pairing is stored. Called at most once per attempt, at the step the
+/// protocol allows it (see the module docs).
+pub trait PairStore {
+    /// Stores `peer` as paired.
+    fn save(&self, peer: &Paired) -> anyhow::Result<()>;
+    /// Takes back a [`PairStore::save`]: the other device did not confirm that
+    /// it stored us too. Must restore what was there before (a device that was
+    /// already paired stays paired).
+    fn undo(&self, peer: &Paired);
+}
+
 impl Node {
     /// Pairs with the device at `addr`, which must be showing `pin` (bounded).
+    /// `store` is called only after the other device said it stored us.
     pub async fn pair_join(
         &self,
         addr: impl Into<EndpointAddr>,
         pin: &str,
         my_name: &str,
+        store: &impl PairStore,
     ) -> anyhow::Result<Paired> {
         let addr = addr.into();
         let my_id = self.endpoint_id();
@@ -56,8 +86,8 @@ impl Node {
                 .await
                 .context("could not reach the other device")?;
             let (mut send, mut recv) = conn.open_bi().await.context("could not open stream")?;
-            let result = exchange(&conn, &mut send, &mut recv, my_id, pin, my_name, true).await;
-            // Joiner closes in every case; on success H has everything it needs.
+            let result =
+                join_exchange(&conn, &mut send, &mut recv, my_id, pin, my_name, store).await;
             conn.close(VarInt::from_u32(CLOSE_OK), b"done");
             result
         })
@@ -66,27 +96,48 @@ impl Node {
     }
 
     /// Answers an incoming pairing attempt with `pin` (bounded). `Err` if the other
-    /// device used a different code or broke off.
+    /// device used a different code, broke off, or did not confirm it stored us.
+    ///
+    /// `reserve_guess` is called once the joiner's confirmation (its one guess at
+    /// the code) has fully arrived, before it is checked: return `false` when no
+    /// guesses are left, and the attempt ends unanswered. An attempt that never
+    /// gets that far has not guessed and does not call it.
     pub async fn pair_host(
         &self,
-        pending: Pending,
+        conn: Accepted,
         pin: &str,
         my_name: &str,
+        reserve_guess: impl FnOnce() -> bool,
+        store: &impl PairStore,
     ) -> anyhow::Result<Paired> {
         let my_id = self.endpoint_id();
+        let conn = conn.conn;
+        if conn.alpn() != PAIR_ALPN {
+            bail!("not a pairing request");
+        }
         timeout(PAIR_TIMEOUT, async {
-            let conn = pending
-                .incoming
+            let (mut send, mut recv) = timeout(GUESS_TIMEOUT, conn.accept_bi())
                 .await
-                .context("incoming connection failed")?;
-            if conn.alpn() != PAIR_ALPN {
-                bail!("not a pairing request");
-            }
-            let (mut send, mut recv) = conn.accept_bi().await.context("peer opened no stream")?;
-            let result = exchange(&conn, &mut send, &mut recv, my_id, pin, my_name, false).await;
-            // Let the joiner read our last frame and close first.
+                .map_err(|_| anyhow!("the other device sent nothing"))?
+                .context("peer opened no stream")?;
+            let result = host_exchange(
+                &conn,
+                (&mut send, &mut recv),
+                my_id,
+                pin,
+                my_name,
+                reserve_guess,
+                store,
+            )
+            .await;
             let _ = send.finish();
-            let _ = timeout(Duration::from_secs(5), conn.closed()).await;
+            if result.is_ok() {
+                // The joiner waits for this close after its last frame.
+                conn.close(VarInt::from_u32(CLOSE_OK), b"done");
+            } else {
+                // Let the joiner read our last frame and close first.
+                let _ = timeout(Duration::from_secs(5), conn.closed()).await;
+            }
             result
         })
         .await
@@ -94,40 +145,91 @@ impl Node {
     }
 }
 
-async fn exchange(
+async fn join_exchange(
     conn: &Connection,
     send: &mut SendStream,
     recv: &mut RecvStream,
     my_id: EndpointId,
     pin: &str,
     my_name: &str,
-    joiner: bool,
+    store: &impl PairStore,
 ) -> anyhow::Result<Paired> {
     let peer = conn.remote_id();
     let (state, msg) = Pairing::start(pin, *my_id.as_bytes(), *peer.as_bytes());
     write(send, &to_hex(&msg)).await?;
     let peer_msg = from_hex(&read(recv).await?).ok_or_else(|| anyhow!("bad pairing message"))?;
     let confirm = state.finish(&peer_msg)?;
+    write(send, &confirm.mine_hex()).await?;
+    let theirs = read(recv).await?;
+    if theirs == WRONG_CODE || !confirm.check(&theirs) {
+        bail!("wrong pairing code");
+    }
+    let paired = Paired {
+        id: peer,
+        name: clean_name(&read(recv).await?),
+    };
+    write(send, &clean_name(my_name)).await?;
+    if read(recv).await? != SAVED {
+        bail!("the other device could not save the pairing - try again");
+    }
+    if let Err(e) = store.save(&paired) {
+        let _ = write(send, FAILED).await;
+        return Err(e.context("could not save the pairing"));
+    }
+    write(send, SAVED).await?;
+    let _ = send.finish();
+    // Wait (bounded) until H has read it and closes, so our own close does not
+    // cut the frame off.
+    let _ = timeout(Duration::from_secs(5), conn.closed()).await;
+    Ok(paired)
+}
 
-    if joiner {
-        write(send, &confirm.mine_hex()).await?;
+async fn host_exchange(
+    conn: &Connection,
+    (send, recv): (&mut SendStream, &mut RecvStream),
+    my_id: EndpointId,
+    pin: &str,
+    my_name: &str,
+    reserve_guess: impl FnOnce() -> bool,
+    store: &impl PairStore,
+) -> anyhow::Result<Paired> {
+    let peer = conn.remote_id();
+    let (state, msg) = Pairing::start(pin, *my_id.as_bytes(), *peer.as_bytes());
+    // Until the guess has arrived, a stalled attempt is cut off early.
+    let (confirm, theirs) = timeout(GUESS_TIMEOUT, async {
+        write(send, &to_hex(&msg)).await?;
+        let peer_msg =
+            from_hex(&read(recv).await?).ok_or_else(|| anyhow!("bad pairing message"))?;
+        let confirm = state.finish(&peer_msg)?;
         let theirs = read(recv).await?;
-        if theirs == WRONG_CODE || !confirm.check(&theirs) {
-            bail!("wrong pairing code");
+        anyhow::Ok((confirm, theirs))
+    })
+    .await
+    .map_err(|_| anyhow!("the other device stopped before trying a code"))??;
+    if !reserve_guess() {
+        bail!("too many failed attempts");
+    }
+    if !confirm.check(&theirs) {
+        write(send, WRONG_CODE).await?;
+        bail!("the other device typed a wrong pairing code");
+    }
+    write(send, &confirm.mine_hex()).await?;
+    write(send, &clean_name(my_name)).await?;
+    let paired = Paired {
+        id: peer,
+        name: clean_name(&read(recv).await?),
+    };
+    if let Err(e) = store.save(&paired) {
+        let _ = write(send, FAILED).await;
+        return Err(e.context("could not save the pairing"));
+    }
+    write(send, SAVED).await?;
+    match read(recv).await {
+        Ok(answer) if answer == SAVED => Ok(paired),
+        _ => {
+            store.undo(&paired);
+            bail!("the other device did not save the pairing - try again")
         }
-        write(send, &clean_name(my_name)).await?;
-        let name = clean_name(&read(recv).await?);
-        Ok(Paired { id: peer, name })
-    } else {
-        let theirs = read(recv).await?;
-        if !confirm.check(&theirs) {
-            write(send, WRONG_CODE).await?;
-            bail!("the other device typed a wrong pairing code");
-        }
-        write(send, &confirm.mine_hex()).await?;
-        let name = clean_name(&read(recv).await?);
-        write(send, &clean_name(my_name)).await?;
-        Ok(Paired { id: peer, name })
     }
 }
 
