@@ -40,3 +40,32 @@ async fn two_devices_see_each_other_and_a_silent_one_stays_hidden() -> anyhow::R
     quiet.close().await;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "needs multicast on the local network; takes ~75 s"]
+async fn devices_stay_visible_across_the_one_minute_rebuild() -> anyhow::Result<()> {
+    let a = Node::bind(false).await?;
+    let b = Node::bind(false).await?;
+    let near_a = a.nearby(true)?;
+    let _near_b = b.nearby(true)?;
+    let mut wa = near_a.watch();
+    let mut lost = false;
+    let mut seen_once = false;
+    let end = tokio::time::Instant::now() + Duration::from_secs(75);
+    while tokio::time::Instant::now() < end {
+        let here = wa.borrow_and_update().contains(&b.endpoint_id());
+        seen_once |= here;
+        if seen_once && !here {
+            lost = true;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), wa.changed()).await;
+    }
+    assert!(seen_once, "A must see B");
+    assert!(
+        !lost,
+        "B must not disappear while both keep running (rebuild at 60 s)"
+    );
+    a.close().await;
+    b.close().await;
+    Ok(())
+}
