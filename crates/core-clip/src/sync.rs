@@ -45,6 +45,20 @@ pub struct Control {
     pub paused: bool,
     /// See [`SyncOptions::passwords`].
     pub passwords: bool,
+    /// Counts every switch to paused. A watch only keeps the latest value, so a
+    /// pause and resume that both happen while the loop is busy (e.g. a slow
+    /// send) would otherwise go unseen, and a copy made meanwhile would go out.
+    pub pauses: u64,
+}
+
+impl Control {
+    /// Pauses or resumes, counting the pause (see [`Control::pauses`]).
+    pub fn set_paused(&mut self, on: bool) {
+        if on && !self.paused {
+            self.pauses = self.pauses.wrapping_add(1);
+        }
+        self.paused = on;
+    }
 }
 
 /// [`run_sync_with`] with passwords off.
@@ -78,8 +92,8 @@ pub async fn run_sync_with<C: Clipboard>(
     opts: SyncOptions,
 ) -> anyhow::Result<()> {
     let (_keep, ctl) = watch::channel(Control {
-        paused: false,
         passwords: opts.passwords,
+        ..Control::default()
     });
     run_sync_live(clip, tx, rx, opts, ctl).await
 }
@@ -151,10 +165,12 @@ pub async fn run_sync_live<C: Clipboard>(
                         break Err(e);
                     }
                 }
-                if new.paused {
+                // Paused (and maybe resumed already) since the last look.
+                let paused_meanwhile = new.pauses != now_ctl.pauses;
+                if new.paused || paused_meanwhile {
                     pending = None;
                 }
-                if now_ctl.paused && !new.paused {
+                if (now_ctl.paused || paused_meanwhile) && !new.paused {
                     // Resuming: what was copied while paused stays here.
                     resync = !reseed(&mut clip, &mut guard);
                 }

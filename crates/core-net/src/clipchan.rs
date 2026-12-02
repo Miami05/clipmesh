@@ -10,7 +10,9 @@ use iroh::{EndpointAddr, EndpointId};
 use tokio::time::timeout;
 
 use crate::frame;
-use crate::node::{CLOSE_OK, CLOSE_REFUSED, HANDSHAKE_TIMEOUT, IO_TIMEOUT, Node, Pending};
+use crate::node::{
+    Accepted, CLOSE_OK, CLOSE_REFUSED, HANDSHAKE_TIMEOUT, IO_TIMEOUT, Node, Pending,
+};
 
 /// Application protocol identifier for clipboard sync.
 /// `/1`: every clip carries a kind tag (normal text or password).
@@ -111,6 +113,22 @@ impl Pending {
     ) -> anyhow::Result<(ClipTx, ClipRx)> {
         timeout(HANDSHAKE_TIMEOUT, async {
             let conn = self.incoming.await.context("incoming connection failed")?;
+            Accepted { conn }.clip_channel_from(allow).await
+        })
+        .await
+        .map_err(|_| anyhow!("handshake timed out after {HANDSHAKE_TIMEOUT:?}"))?
+    }
+}
+
+impl Accepted {
+    /// Like [`Pending::clip_channel_from`], for a connection whose handshake is
+    /// already done (bounded: the greeting must arrive in time).
+    pub async fn clip_channel_from(
+        self,
+        allow: impl Fn(&EndpointId) -> bool,
+    ) -> anyhow::Result<(ClipTx, ClipRx)> {
+        let conn = self.conn;
+        timeout(HANDSHAKE_TIMEOUT, async {
             if conn.alpn() != CLIP_ALPN {
                 bail!("peer did not ask for clipboard sync");
             }

@@ -5,6 +5,7 @@
 pub mod clipboard;
 pub mod config;
 pub mod engine;
+pub mod pair;
 pub mod sensitive;
 
 /// Makes peer text safe to print: control characters (including terminal escape

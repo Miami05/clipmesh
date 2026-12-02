@@ -16,7 +16,7 @@ core-clip = { version = "0.0.1", path = "../core-clip" }
 core-net = { version = "0.0.1", path = "../core-net" }
 gethostname = "1"
 iroh = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

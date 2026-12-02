@@ -1,52 +1,183 @@
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use core_net::Node;
+use core_net::{Node, PairStore, Paired};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
-type PairResults = (
-    anyhow::Result<core_net::Paired>,
-    anyhow::Result<core_net::Paired>,
-    String,
-    String,
-);
+/// Records what pairing stored; can be told to fail.
+#[derive(Default)]
+struct Store {
+    saved: Mutex<Vec<String>>,
+    undone: Mutex<Vec<String>>,
+    fail: bool,
+}
+
+impl PairStore for Store {
+    fn save(&self, peer: &Paired) -> anyhow::Result<()> {
+        if self.fail {
+            anyhow::bail!("disk full");
+        }
+        self.saved.lock().unwrap().push(peer.name.clone());
+        Ok(())
+    }
+    fn undo(&self, peer: &Paired) {
+        self.undone.lock().unwrap().push(peer.name.clone());
+    }
+}
+
+impl Store {
+    fn failing() -> Self {
+        Self {
+            fail: true,
+            ..Self::default()
+        }
+    }
+    /// Names stored and not taken back.
+    fn kept(&self) -> Vec<String> {
+        let undone = self.undone.lock().unwrap();
+        self.saved
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|n| !undone.contains(n))
+            .cloned()
+            .collect()
+    }
+}
+
+struct Outcome {
+    joined: anyhow::Result<Paired>,
+    hosted: anyhow::Result<Paired>,
+    guesses: usize,
+    a_id: String,
+    b_id: String,
+}
 
 /// Runs one pairing: B shows `host_pin`, A types `join_pin`.
-async fn pair(host_pin: &'static str, join_pin: &'static str) -> anyhow::Result<PairResults> {
+async fn pair(
+    host_pin: &'static str,
+    join_pin: &'static str,
+    host_store: Arc<Store>,
+    join_store: &Store,
+) -> anyhow::Result<Outcome> {
     let b = Node::bind(false).await?;
     let a = Node::bind(false).await?;
     let (a_id, b_id) = (a.id(), b.id());
     let addr = b.addr();
     let host = tokio::spawn(async move {
         let pending = b.accept().await.expect("endpoint is open");
-        let r = b.pair_host(pending, host_pin, "Windows PC").await;
+        let conn = pending.accept().await.expect("handshake");
+        let mut guesses = 0;
+        let r = b
+            .pair_host(
+                conn,
+                host_pin,
+                "Windows PC",
+                || {
+                    guesses += 1;
+                    true
+                },
+                &*host_store,
+            )
+            .await;
         b.close().await;
-        r
+        (r, guesses)
     });
-    let joined = a.pair_join(addr, join_pin, "MacBook").await;
-    let hosted = tokio::time::timeout(LIMIT, host).await??;
+    let joined = a.pair_join(addr, join_pin, "MacBook", join_store).await;
+    let (hosted, guesses) = tokio::time::timeout(LIMIT, host).await??;
     a.close().await;
-    Ok((joined, hosted, a_id, b_id))
+    Ok(Outcome {
+        joined,
+        hosted,
+        guesses,
+        a_id,
+        b_id,
+    })
 }
 
 #[tokio::test]
-async fn same_code_pairs_and_swaps_names() -> anyhow::Result<()> {
-    let (joined, hosted, a_id, b_id) = pair("482913", "482913").await?;
-    let joined = joined?;
-    let hosted = hosted?;
-    assert_eq!(joined.id.to_string(), b_id);
+async fn same_code_pairs_swaps_names_and_both_store() -> anyhow::Result<()> {
+    let host_store = Arc::new(Store::default());
+    let join_store = Store::default();
+    let o = pair("482913", "482913", host_store.clone(), &join_store).await?;
+    let joined = o.joined?;
+    let hosted = o.hosted?;
+    assert_eq!(joined.id.to_string(), o.b_id);
     assert_eq!(joined.name, "Windows PC");
-    assert_eq!(hosted.id.to_string(), a_id);
+    assert_eq!(hosted.id.to_string(), o.a_id);
     assert_eq!(hosted.name, "MacBook");
+    assert_eq!(o.guesses, 1);
+    assert_eq!(host_store.kept(), ["MacBook"]);
+    assert_eq!(join_store.kept(), ["Windows PC"]);
     Ok(())
 }
 
 #[tokio::test]
-async fn wrong_code_fails_on_both_sides() -> anyhow::Result<()> {
-    let (joined, hosted, _, _) = pair("482913", "482914").await?;
-    let err = format!("{:#}", joined.expect_err("joiner must fail"));
+async fn wrong_code_fails_on_both_sides_and_stores_nothing() -> anyhow::Result<()> {
+    let host_store = Arc::new(Store::default());
+    let join_store = Store::default();
+    let o = pair("482913", "482914", host_store.clone(), &join_store).await?;
+    let err = format!("{:#}", o.joined.expect_err("joiner must fail"));
     assert!(err.contains("wrong pairing code"), "{err}");
-    assert!(hosted.is_err(), "host must not trust a wrong code");
+    assert!(o.hosted.is_err(), "host must not trust a wrong code");
+    assert_eq!(o.guesses, 1, "a wrong code is one guess");
+    assert!(host_store.saved.lock().unwrap().is_empty());
+    assert!(join_store.saved.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn joiner_that_cannot_store_makes_the_host_take_it_back() -> anyhow::Result<()> {
+    let host_store = Arc::new(Store::default());
+    let join_store = Store::failing();
+    let o = pair("111222", "111222", host_store.clone(), &join_store).await?;
+    assert!(o.joined.is_err());
+    let err = format!("{:#}", o.hosted.expect_err("host must fail"));
+    assert!(err.contains("did not save"), "{err}");
+    assert!(
+        host_store.kept().is_empty(),
+        "host keeps nothing the joiner did not confirm"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn host_that_cannot_store_means_the_joiner_stores_nothing() -> anyhow::Result<()> {
+    let host_store = Arc::new(Store::failing());
+    let join_store = Store::default();
+    let o = pair("333444", "333444", host_store, &join_store).await?;
+    let err = format!("{:#}", o.joined.expect_err("joiner must fail"));
+    assert!(err.contains("could not save"), "{err}");
+    assert!(o.hosted.is_err());
+    assert!(
+        join_store.saved.lock().unwrap().is_empty(),
+        "joiner stores only after the host confirmed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_guess_left_means_no_answer() -> anyhow::Result<()> {
+    let b = Node::bind(false).await?;
+    let a = Node::bind(false).await?;
+    let addr = b.addr();
+    let host_store = Store::default();
+    let host = async {
+        let conn = b.accept().await.expect("open").accept().await?;
+        b.pair_host(conn, "555666", "PC", || false, &host_store)
+            .await
+    };
+    let join_store = Store::default();
+    let (hosted, joined) = tokio::join!(host, a.pair_join(addr, "555666", "Mac", &join_store));
+    let err = format!("{:#}", hosted.expect_err("no guesses left"));
+    assert!(err.contains("too many failed attempts"), "{err}");
+    let err = format!("{:#}", joined.expect_err("joiner gets no answer"));
+    assert!(!err.contains("wrong pairing code"), "{err}");
+    assert!(host_store.saved.lock().unwrap().is_empty());
+    assert!(join_store.saved.lock().unwrap().is_empty());
+    a.close().await;
+    b.close().await;
     Ok(())
 }
 
