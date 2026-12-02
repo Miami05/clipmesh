@@ -6,7 +6,9 @@ pub mod nearby;
 pub mod node;
 pub mod pairchan;
 
-pub use clipchan::{CLIP_ALPN, Clip, ClipLink, ClipRx, ClipTx, MAX_CLIP};
+pub use clipchan::{
+    CLIP_ALPN, Clip, ClipLink, ClipRx, ClipTx, MAX_CLIP, RefusedByPeer, is_refusal,
+};
 
 pub use nearby::Nearby;
 pub use node::{ALPN, Accepted, LineReceiver, LineSender, Node, Pending};

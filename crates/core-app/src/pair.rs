@@ -56,124 +56,104 @@ pub enum JoinTarget {
     Addr(EndpointAddr),
 }
 
-/// Stores a pairing in the paired-devices file; can take it back, restoring a
-/// name the device had before (re-pairing a known device must not unpair it).
+/// Stores pairings in the paired-devices file, and can take them back.
 ///
-/// One store is shared by all attempts against one shown code. Per device it
-/// remembers the entry from before the first save and how many saves are not
-/// taken back yet; only when the last one is taken back is that entry restored.
-/// So a failing or cancelled attempt never removes what a parallel attempt of
-/// the same device stored and kept.
+/// A save writes a `pending` line (one atomic file write): the device is
+/// never trusted for sync until [`PairStore::keep`] turns it into a confirmed
+/// entry. A confirmed entry from before (re-pairing a known device) is left
+/// as it is meanwhile, so taking the save back restores it simply by dropping
+/// the pending line. A device that is forgotten meanwhile stays forgotten (a
+/// forget also drops its pending line, and keep promotes only a pending line
+/// that is still there). If a write fails, the pending line stays: the device
+/// stays untrusted (fail closed) until the engine's next start drops it.
+///
+/// One store serves the whole engine: every shown code and every join. Per
+/// device it counts the saves that are neither kept nor taken back, and the
+/// pending line goes only when the last one ends. So a late rollback of an old,
+/// cancelled attempt can never undo a newer attempt of the same device.
 pub(crate) struct FileStore {
     dir: PathBuf,
-    /// Per device: the entry before the first open save, and open saves.
-    open: Mutex<HashMap<EndpointId, (Option<String>, usize)>>,
-    /// Saves that are neither kept nor taken back yet: not trusted for sync.
-    provisional: Provisional,
+    /// Per device: saves neither kept nor taken back yet.
+    open: Mutex<HashMap<EndpointId, usize>>,
 }
 
 impl FileStore {
-    pub(crate) fn new(dir: &Path, provisional: Provisional) -> Self {
+    pub(crate) fn new(dir: &Path) -> Self {
         Self {
             dir: dir.to_path_buf(),
             open: Mutex::new(HashMap::new()),
-            provisional,
-        }
-    }
-}
-
-/// Devices with a pairing in flight: already in the paired-devices file (so a
-/// failing disk is noticed before the other side is told "saved"), but not
-/// confirmed by the other device yet. Sync must not trust them until then: an
-/// attempt that is rolled back must never have received a clip.
-///
-/// Counted per device, so parallel attempts of one device each hold it until
-/// they are kept or taken back. In memory only: one engine per device holds
-/// the device lock, and only the engine syncs.
-#[derive(Clone, Default)]
-pub(crate) struct Provisional(Arc<Mutex<HashMap<EndpointId, usize>>>);
-
-impl Provisional {
-    fn add(&self, id: EndpointId) {
-        *self.lock().entry(id).or_insert(0) += 1;
-    }
-
-    fn remove(&self, id: EndpointId) {
-        let mut map = self.lock();
-        if let Some(n) = map.get_mut(&id) {
-            *n -= 1;
-            if *n == 0 {
-                map.remove(&id);
-            }
         }
     }
 
-    /// True while a pairing of `id` waits for the other side's confirmation.
-    pub(crate) fn contains(&self, id: &EndpointId) -> bool {
-        self.lock().contains_key(id)
+    /// Ends one open save of `peer`; true if another one is still open.
+    fn close_one(open: &mut HashMap<EndpointId, usize>, id: &EndpointId) -> Option<bool> {
+        let n = open.get_mut(id)?;
+        *n -= 1;
+        if *n == 0 {
+            open.remove(id);
+            Some(false)
+        } else {
+            Some(true)
+        }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<EndpointId, usize>> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    /// Drops pending lines left by an engine that did not end its pairings
+    /// (a crash). Only while holding the device lock, at engine start: the
+    /// pending lines of a running engine belong to live attempts.
+    pub(crate) fn drop_stale(dir: &Path) -> anyhow::Result<()> {
+        config::Paired::update(dir, |list| {
+            let had = !list.pending.is_empty();
+            list.pending.clear();
+            ((), had)
+        })
     }
 }
 
 impl PairStore for FileStore {
     fn save(&self, peer: &Paired) -> anyhow::Result<()> {
-        let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
-        let before = config::Paired::update(&self.dir, |list| {
-            let old = list
-                .devices
-                .iter()
-                .find(|d| d.id == peer.id)
-                .map(|d| d.name.clone());
-            list.add(peer.id, &peer.name);
-            (old, true)
+        let mut open = self.lock();
+        config::Paired::update(&self.dir, |list| {
+            list.set_pending(peer.id, &peer.name);
+            ((), true)
         })?;
-        let entry = open.entry(peer.id).or_insert((before.clone(), 0));
-        if before.is_none() {
-            // Not in the list at this save (new, or forgotten since an earlier
-            // open save): taking it all back must leave it out, not restore an
-            // entry from before a forget.
-            entry.0 = None;
-        }
-        entry.1 += 1;
-        self.provisional.add(peer.id);
+        *open.entry(peer.id).or_insert(0) += 1;
         Ok(())
     }
 
     fn keep(&self, peer: &Paired) {
-        self.provisional.remove(peer.id);
+        let mut open = self.lock();
+        let still_open = Self::close_one(&mut open, &peer.id).unwrap_or(false);
+        let kept = config::Paired::update(&self.dir, |list| {
+            let changed = list.confirm(peer.id, &peer.name, still_open);
+            ((), changed)
+        });
+        if let Err(e) = kept {
+            // Fail closed: the pending line stays, the device is not trusted.
+            eprintln!("could not finish the pairing (pair again): {e:#}");
+        }
     }
 
     fn undo(&self, peer: &Paired) {
-        let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
-        let Some((_, count)) = open.get_mut(&peer.id) else {
-            return;
-        };
-        self.provisional.remove(peer.id);
-        *count -= 1;
-        if *count > 0 {
-            return; // another attempt's save still stands (or was kept)
+        let mut open = self.lock();
+        match Self::close_one(&mut open, &peer.id) {
+            None => return,       // no open save
+            Some(true) => return, // another attempt's save still stands
+            Some(false) => {}
         }
-        let Some((before, _)) = open.remove(&peer.id) else {
-            return;
-        };
         let undone = config::Paired::update(&self.dir, |list| {
-            // Forgotten since the save (Forget, `clipd forget`): it stays
-            // forgotten. Restoring the earlier entry would trust it again.
-            if !list.contains(&peer.id) {
-                return ((), false);
-            }
-            match &before {
-                Some(old_name) => list.add(peer.id, old_name),
-                None => list.devices.retain(|d| d.id != peer.id),
-            }
-            ((), true)
+            let changed = list.drop_pending(&peer.id);
+            ((), changed)
         });
         if let Err(e) = undone {
-            eprintln!("could not take back the pairing: {e:#}");
+            // Fail closed: the pending line stays, the device is not trusted.
+            eprintln!("could not take back the pairing (it stays untrusted): {e:#}");
         }
+    }
+}
+
+impl FileStore {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<EndpointId, usize>> {
+        self.open.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -182,16 +162,13 @@ impl PairStore for FileStore {
 /// hold up a real one. Ends after [`MAX_FAILED`] guesses without success.
 pub(crate) async fn host(
     node: Arc<Node>,
-    dir: PathBuf,
+    store: Arc<FileStore>,
     name: String,
     pin: String,
     mut inbox: mpsc::Receiver<Accepted>,
     window: Duration,
-    provisional: Provisional,
 ) -> anyhow::Result<Paired> {
     let guesses = Arc::new(AtomicU32::new(MAX_FAILED));
-    // Shared, so attempts of the same device cannot undo each other's save.
-    let store = Arc::new(FileStore::new(&dir, provisional));
     let mut attempts: JoinSet<anyhow::Result<Paired>> = JoinSet::new();
     // Running attempts, oldest first, with "has guessed" flags.
     let mut live: VecDeque<(tokio::task::Id, tokio::task::AbortHandle, Arc<AtomicBool>)> =
@@ -262,19 +239,17 @@ pub(crate) async fn host(
 /// Types `pin` on the device given by `target`.
 pub(crate) async fn join(
     node: &Node,
-    dir: &Path,
+    store: &FileStore,
     name: &str,
     target: JoinTarget,
     pin: &str,
     beacon: Option<u16>,
-    provisional: Provisional,
 ) -> anyhow::Result<Paired> {
-    let store = FileStore::new(dir, provisional);
     match target {
-        JoinTarget::Device(id) => node.pair_join(id, pin, name, &store).await,
+        JoinTarget::Device(id) => node.pair_join(id, pin, name, store).await,
         JoinTarget::Addr(addr) => {
             node.add_addr(addr.clone());
-            node.pair_join(addr, pin, name, &store).await
+            node.pair_join(addr, pin, name, store).await
         }
         JoinTarget::Search => {
             let port = beacon.ok_or_else(|| anyhow!("network search is turned off"))?;
@@ -284,7 +259,7 @@ pub(crate) async fn join(
                      other device"
                 )
             })?;
-            search_and_join(node, socket, pin, name, &store).await
+            search_and_join(node, socket, pin, name, store).await
         }
     }
 }
@@ -401,162 +376,258 @@ mod tests {
         assert_eq!(parse_beacon(&[0xff, 0xfe]), None);
     }
 
-    #[test]
-    fn undo_restores_an_earlier_pairing_and_drops_a_new_one() {
-        let dir = std::env::temp_dir().join(format!("clipmesh-undo-{}", std::process::id()));
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("clipmesh-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn peer(n: u8, name: &str) -> Paired {
+        Paired {
+            id: id(n),
+            name: name.into(),
+        }
+    }
+
+    fn list(dir: &Path) -> config::Paired {
+        config::Paired::load(dir).unwrap()
+    }
+
+    /// Writes to the paired-devices file fail from now on (reads still work):
+    /// the temp file it is written through is blocked by a folder.
+    fn break_writes(dir: &Path) {
+        let tmp = dir.join(format!("paired-devices.tmp{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("blocked")).unwrap();
+    }
+
+    fn mend_writes(dir: &Path) {
+        let tmp = dir.join(format!("paired-devices.tmp{}", std::process::id()));
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn undo_restores_an_earlier_pairing_and_drops_a_new_one() {
+        let dir = scratch("undo");
         // Already paired as "Old Mac": re-pairing then undo keeps it paired.
         config::Paired::update(&dir, |l| {
             l.add(id(1), "Old Mac");
             ((), true)
         })
         .unwrap();
-        let s = FileStore::new(&dir, Provisional::default());
-        let peer = Paired {
-            id: id(1),
-            name: "New Mac".into(),
-        };
-        s.save(&peer).unwrap();
-        assert_eq!(config::Paired::load(&dir).unwrap().name(&id(1)), "New Mac");
-        s.undo(&peer);
-        let list = config::Paired::load(&dir).unwrap();
-        assert!(list.contains(&id(1)), "an earlier pairing must survive");
-        assert_eq!(list.name(&id(1)), "Old Mac");
+        let s = FileStore::new(&dir);
+        let repair = peer(1, "New Mac");
+        s.save(&repair).unwrap();
+        assert!(
+            !list(&dir).trusts(&id(1)),
+            "a re-pair in flight is not trusted"
+        );
+        s.undo(&repair);
+        let l = list(&dir);
+        assert!(l.trusts(&id(1)), "an earlier pairing must survive");
+        assert_eq!(l.name(&id(1)), "Old Mac");
+        // Kept: the new name.
+        s.save(&repair).unwrap();
+        s.keep(&repair);
+        assert!(list(&dir).trusts(&id(1)));
+        assert_eq!(list(&dir).name(&id(1)), "New Mac");
         // A new device: undo removes it.
-        let s = FileStore::new(&dir, Provisional::default());
-        let fresh = Paired {
-            id: id(2),
-            name: "Phone".into(),
-        };
+        let fresh = peer(2, "Phone");
         s.save(&fresh).unwrap();
         s.undo(&fresh);
-        assert!(!config::Paired::load(&dir).unwrap().contains(&id(2)));
+        let l = list(&dir);
+        assert!(!l.contains(&id(2)) && !l.is_pending(&id(2)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Two attempts of the same device against one code (Fable, 2d.3 review):
-    /// the failing one's undo must not remove what the kept one stored, and
-    /// when both are taken back the entry from before comes back.
+    /// Two attempts of the same device (Fable, 2d.3 review): the failing one's
+    /// undo must not remove what the kept one stored, and when both are taken
+    /// back the entry from before comes back.
     #[test]
     fn parallel_attempts_of_one_device_do_not_undo_each_other() {
-        let dir = std::env::temp_dir().join(format!("clipmesh-undo2-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let s = FileStore::new(&dir, Provisional::default());
-        let peer = Paired {
-            id: id(3),
-            name: "Joiner".into(),
-        };
-        s.save(&peer).unwrap(); // attempt 1, before = not paired
-        s.save(&peer).unwrap(); // attempt 2, kept (never undone)
-        s.undo(&peer); // attempt 1 is cancelled
+        let dir = scratch("undo2");
+        let s = FileStore::new(&dir);
+        let joiner = peer(3, "Joiner");
+        s.save(&joiner).unwrap(); // attempt 1, before = not paired
+        s.save(&joiner).unwrap(); // attempt 2
+        s.keep(&joiner); // attempt 2 kept
+        assert!(!list(&dir).trusts(&id(3)), "attempt 1 is still open");
+        s.undo(&joiner); // attempt 1 is cancelled
         assert!(
-            config::Paired::load(&dir).unwrap().contains(&id(3)),
-            "the kept attempt's entry must stay"
+            list(&dir).trusts(&id(3)),
+            "the kept attempt's entry must stay, trusted now"
         );
         // Both taken back: back to not paired.
-        let s = FileStore::new(&dir, Provisional::default());
-        let other = Paired {
-            id: id(4),
-            name: "Other".into(),
-        };
+        let other = peer(4, "Other");
         s.save(&other).unwrap();
         s.save(&other).unwrap();
         s.undo(&other);
-        assert!(config::Paired::load(&dir).unwrap().contains(&id(4)));
+        assert!(list(&dir).is_pending(&id(4)));
         s.undo(&other);
-        assert!(!config::Paired::load(&dir).unwrap().contains(&id(4)));
+        let l = list(&dir);
+        assert!(!l.contains(&id(4)) && !l.is_pending(&id(4)));
         // An undo without a save does nothing.
         s.undo(&other);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Sol, 2d.3 review: a cancelled attempt's rollback can run late (its
+    /// task is aborted, not awaited), after a newer attempt of the same device
+    /// against a new code. One store serves the whole engine, so the late
+    /// rollback cannot take away the newer pairing, in either order.
+    #[test]
+    fn a_late_rollback_never_removes_a_newer_pairing() {
+        let dir = scratch("late");
+        let s = FileStore::new(&dir);
+        let old = peer(9, "Mac");
+        let new = peer(9, "Mac");
+        // Old attempt saved; the new one saves and is kept; then the old
+        // attempt's rollback runs.
+        s.save(&old).unwrap();
+        s.save(&new).unwrap();
+        s.keep(&new);
+        s.undo(&old);
+        assert!(list(&dir).trusts(&id(9)), "kept, then late undo");
+        config::Paired::update(&dir, |l| ((), l.remove("Mac") > 0)).unwrap();
+        // The old rollback runs before the new attempt is kept.
+        s.save(&old).unwrap();
+        s.save(&new).unwrap();
+        s.undo(&old);
+        assert!(
+            list(&dir).is_pending(&id(9)),
+            "the new attempt still holds it"
+        );
+        s.keep(&new);
+        assert!(list(&dir).trusts(&id(9)), "late undo, then kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A re-pair that fails or is cancelled after the device was forgotten
     /// (Astra/Fable, 2d.3 review): taking the save back must not bring the
-    /// forgotten device back.
+    /// forgotten device back, and keeping it neither.
     #[test]
     fn failed_repair_vs_forget() {
-        let dir = std::env::temp_dir().join(format!("clipmesh-undo3-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("undo3");
         config::Paired::update(&dir, |l| {
             l.add(id(5), "Old Mac");
             ((), true)
         })
         .unwrap();
-        let s = FileStore::new(&dir, Provisional::default());
-        let peer = Paired {
-            id: id(5),
-            name: "New Mac".into(),
-        };
-        s.save(&peer).unwrap(); // re-pair in flight
+        let s = FileStore::new(&dir);
+        let repair = peer(5, "New Mac");
+        s.save(&repair).unwrap(); // re-pair in flight
         config::Paired::update(&dir, |l| ((), l.remove(&id(5).to_string()) > 0)).unwrap();
-        s.undo(&peer); // the re-pair fails afterwards
+        s.undo(&repair); // the re-pair fails afterwards
         assert!(
-            !config::Paired::load(&dir).unwrap().contains(&id(5)),
+            !list(&dir).contains(&id(5)),
             "a forgotten device must stay forgotten"
         );
-        // Same for a first pairing.
-        let fresh = Paired {
-            id: id(6),
-            name: "Phone".into(),
-        };
+        // Same for a first pairing, forgotten by its name.
+        let fresh = peer(6, "Phone");
         s.save(&fresh).unwrap();
         config::Paired::update(&dir, |l| ((), l.remove("Phone") > 0)).unwrap();
         s.undo(&fresh);
-        assert!(config::Paired::load(&dir).unwrap().devices.is_empty());
+        let l = list(&dir);
+        assert!(l.devices.is_empty() && l.pending.is_empty());
+        // Forgotten, then confirmed by the other side: still forgotten.
+        s.save(&fresh).unwrap();
+        config::Paired::update(&dir, |l| ((), l.remove("Phone") > 0)).unwrap();
+        s.keep(&fresh);
+        assert!(!list(&dir).contains(&id(6)), "kept after a forget");
         // Forgotten between two attempts of the same device: once both are
-        // taken back, it stays forgotten (the second save re-added it).
+        // taken back, it stays forgotten.
         config::Paired::update(&dir, |l| {
             l.add(id(5), "Old Mac");
             ((), true)
         })
         .unwrap();
-        s.save(&peer).unwrap();
+        s.save(&repair).unwrap();
         config::Paired::update(&dir, |l| ((), l.remove(&id(5).to_string()) > 0)).unwrap();
-        s.save(&peer).unwrap();
-        s.undo(&peer);
-        s.undo(&peer);
+        s.save(&repair).unwrap();
+        s.undo(&repair);
+        s.undo(&repair);
+        let l = list(&dir);
         assert!(
-            !config::Paired::load(&dir).unwrap().contains(&id(5)),
+            !l.contains(&id(5)) && !l.is_pending(&id(5)),
             "a device forgotten between two attempts must stay forgotten"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A save is provisional (not trusted for sync) until it is kept or
-    /// taken back; parallel attempts of one device each hold it.
+    /// A save is not trusted until it is kept; parallel attempts of one device
+    /// each hold it. Read from the file alone, so every reader agrees.
     #[test]
-    fn saves_are_provisional_until_kept() {
-        let dir = std::env::temp_dir().join(format!("clipmesh-prov-{}", std::process::id()));
+    fn saves_are_untrusted_until_kept() {
+        let dir = scratch("prov");
+        let s = FileStore::new(&dir);
+        let joiner = peer(7, "Joiner");
+        assert!(!list(&dir).trusts(&id(7)));
+        s.save(&joiner).unwrap();
+        assert!(!list(&dir).trusts(&id(7)), "saved but not confirmed");
+        s.save(&joiner).unwrap(); // a second attempt of the same device
+        s.undo(&joiner);
+        assert!(
+            !list(&dir).trusts(&id(7)),
+            "the other attempt is still open"
+        );
+        s.keep(&joiner);
+        assert!(list(&dir).trusts(&id(7)), "kept: trusted now");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let prov = Provisional::default();
-        let s = FileStore::new(&dir, prov.clone());
-        let peer = Paired {
-            id: id(7),
-            name: "Joiner".into(),
-        };
-        assert!(!prov.contains(&id(7)));
-        s.save(&peer).unwrap();
-        assert!(prov.contains(&id(7)), "saved but not confirmed");
-        s.save(&peer).unwrap(); // a second attempt of the same device
-        s.undo(&peer);
-        assert!(prov.contains(&id(7)), "the other attempt is still open");
-        s.keep(&peer);
-        assert!(!prov.contains(&id(7)), "kept: trusted now");
-        assert!(config::Paired::load(&dir).unwrap().contains(&id(7)));
-        // Taken back: no longer provisional (and not paired).
-        let other = Paired {
-            id: id(8),
-            name: "Other".into(),
-        };
-        s.save(&other).unwrap();
-        s.undo(&other);
-        assert!(!prov.contains(&id(8)));
-        // An undo without a save changes nothing.
-        s.undo(&other);
-        assert!(!prov.contains(&id(8)));
+    }
+
+    /// Sol, 2d.3 review: a rollback that cannot be written must leave the
+    /// device untrusted (it was trusted before: the mark was cleared first and
+    /// the entry stayed). Same for a confirmation that cannot be written.
+    #[test]
+    fn a_failed_rollback_or_keep_stays_untrusted() {
+        let dir = scratch("failclosed");
+        let s = FileStore::new(&dir);
+        let joiner = peer(8, "Joiner");
+        s.save(&joiner).unwrap();
+        break_writes(&dir);
+        s.undo(&joiner);
+        let l = list(&dir);
+        assert!(!l.trusts(&id(8)), "a failed rollback must fail closed");
+        assert!(!l.contains(&id(8)));
+        mend_writes(&dir);
+        // A later attempt still works.
+        s.save(&joiner).unwrap();
+        break_writes(&dir);
+        s.keep(&joiner);
+        assert!(
+            !list(&dir).trusts(&id(8)),
+            "an unwritten keep is not trusted"
+        );
+        mend_writes(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sol, 2d.3 review: the pending state is on disk. A crash between the
+    /// save and the other side's confirmation leaves the device untrusted
+    /// after a restart, and the next engine start drops the stale line (a
+    /// confirmed entry from before stays).
+    #[test]
+    fn a_crash_before_the_confirmation_leaves_it_untrusted() {
+        let dir = scratch("crash");
+        config::Paired::update(&dir, |l| {
+            l.add(id(1), "Old Mac");
+            ((), true)
+        })
+        .unwrap();
+        {
+            let s = FileStore::new(&dir);
+            s.save(&peer(2, "Phone")).unwrap();
+            s.save(&peer(1, "New Mac")).unwrap();
+            // Crash: neither kept nor taken back.
+            std::mem::forget(s);
+        }
+        let l = list(&dir);
+        assert!(!l.trusts(&id(2)) && !l.trusts(&id(1)), "after a restart");
+        FileStore::drop_stale(&dir).unwrap();
+        let l = list(&dir);
+        assert!(!l.contains(&id(2)) && l.pending.is_empty());
+        assert!(l.trusts(&id(1)), "the pairing from before stays");
+        assert_eq!(l.name(&id(1)), "Old Mac");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

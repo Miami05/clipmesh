@@ -117,11 +117,25 @@ pub struct Device {
     pub name: String,
 }
 
-/// The devices this one is paired with. File format: one `<code> <name>` per line.
+/// The devices this one is paired with. File format: one `<code> <name>` per
+/// line; a pairing that the other device has not confirmed yet is a
+/// `pending <code> <name>` line.
+///
+/// `devices` holds the confirmed pairings only. A pending line is never
+/// trusted: it does not count in [`Paired::contains`], it blocks a confirmed
+/// entry of the same device in [`Paired::trusts`] (a re-pair in flight), and
+/// older versions skip it ("pending" is not a device key). Being on disk, it
+/// survives a crash: a pairing cut off before its confirmation stays untrusted
+/// after a restart (the engine drops such stale lines when it starts).
 #[derive(Debug, Default)]
 pub struct Paired {
     pub devices: Vec<Device>,
+    /// Pairings not confirmed by the other device yet (at most one per device).
+    pub pending: Vec<Device>,
 }
+
+/// Marks a pairing not confirmed yet in `paired-devices.txt`.
+const PENDING: &str = "pending ";
 
 impl Paired {
     pub fn load(dir: &Path) -> anyhow::Result<Self> {
@@ -136,24 +150,41 @@ impl Paired {
 
     /// Lines that do not parse are skipped (never trusted).
     fn parse(text: &str) -> Self {
-        let devices = text
-            .lines()
-            .filter_map(|line| {
-                let (id, name) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
-                Some(Device {
-                    id: id.parse().ok()?,
-                    name: name.trim().to_owned(),
-                })
+        fn device(line: &str) -> Option<Device> {
+            let (id, name) = line.split_once(' ').unwrap_or((line, ""));
+            Some(Device {
+                id: id.parse().ok()?,
+                name: name.trim().to_owned(),
             })
-            .collect();
-        Self { devices }
+        }
+        let mut list = Self::default();
+        for line in text.lines().map(str::trim) {
+            match line.strip_prefix(PENDING) {
+                Some(rest) => {
+                    if let Some(d) = device(rest.trim()) {
+                        list.set_pending(d.id, &d.name);
+                    }
+                }
+                None => {
+                    if let Some(d) = device(line) {
+                        list.devices.push(d);
+                    }
+                }
+            }
+        }
+        list
     }
 
     fn render(&self) -> String {
-        self.devices
+        let confirmed = self
+            .devices
             .iter()
-            .map(|d| format!("{} {}\n", d.id, d.name))
-            .collect()
+            .map(|d| format!("{} {}\n", d.id, d.name));
+        let pending = self
+            .pending
+            .iter()
+            .map(|d| format!("{PENDING}{} {}\n", d.id, d.name));
+        confirmed.chain(pending).collect()
     }
 
     fn save(&self, dir: &Path) -> anyhow::Result<()> {
@@ -182,17 +213,69 @@ impl Paired {
         });
     }
 
-    /// Removes devices matching a code or a name (case-insensitive). Returns how many.
+    /// Removes devices matching a code or a name (case-insensitive), together
+    /// with a pairing of them still pending. Returns how many devices.
     pub fn remove(&mut self, code_or_name: &str) -> usize {
-        let before = self.devices.len();
-        self.devices.retain(|d| {
-            d.id.to_string() != code_or_name && !d.name.eq_ignore_ascii_case(code_or_name)
-        });
-        before - self.devices.len()
+        let matches = |d: &Device| {
+            d.id.to_string() == code_or_name || d.name.eq_ignore_ascii_case(code_or_name)
+        };
+        let mut gone: Vec<EndpointId> = Vec::new();
+        for d in self.devices.iter().chain(&self.pending) {
+            if matches(d) && !gone.contains(&d.id) {
+                gone.push(d.id);
+            }
+        }
+        self.devices.retain(|d| !gone.contains(&d.id));
+        self.pending.retain(|d| !gone.contains(&d.id));
+        gone.len()
     }
 
+    /// Paired and confirmed (a pending pairing does not count).
     pub fn contains(&self, id: &EndpointId) -> bool {
         self.devices.iter().any(|d| &d.id == id)
+    }
+
+    /// Trusted for sync: paired, confirmed, and no pairing of it in flight.
+    pub fn trusts(&self, id: &EndpointId) -> bool {
+        self.contains(id) && !self.is_pending(id)
+    }
+
+    /// A pairing of `id` waits for the other device's confirmation.
+    pub fn is_pending(&self, id: &EndpointId) -> bool {
+        self.pending.iter().any(|d| &d.id == id)
+    }
+
+    /// Marks a pairing of `id` as in flight (or renames the pending one). A
+    /// confirmed entry of it stays as it is until [`Paired::confirm`].
+    pub fn set_pending(&mut self, id: EndpointId, name: &str) {
+        self.pending.retain(|d| d.id != id);
+        self.pending.push(Device {
+            id,
+            name: name.to_owned(),
+        });
+    }
+
+    /// Makes the pending pairing of `id` a confirmed one under `name`; `false`
+    /// (nothing changed) if none is pending, e.g. it was forgotten meanwhile.
+    /// `still_open`: another attempt of the same device is still in flight, so
+    /// the pending mark stays (untrusted until that one ends too).
+    pub fn confirm(&mut self, id: EndpointId, name: &str, still_open: bool) -> bool {
+        if !self.is_pending(&id) {
+            return false;
+        }
+        self.add(id, name);
+        if !still_open {
+            self.pending.retain(|d| d.id != id);
+        }
+        true
+    }
+
+    /// Ends the pending pairing of `id` (taken back); a confirmed entry from
+    /// before stays as it is. `false` if none was pending.
+    pub fn drop_pending(&mut self, id: &EndpointId) -> bool {
+        let before = self.pending.len();
+        self.pending.retain(|d| &d.id != id);
+        before != self.pending.len()
     }
 
     pub fn name(&self, id: &EndpointId) -> String {
@@ -324,8 +407,44 @@ mod tests {
 
     #[test]
     fn broken_lines_are_never_trusted() {
-        let p = Paired::parse("not-a-key Evil\n\n   \n");
-        assert!(p.devices.is_empty());
+        let p = Paired::parse("not-a-key Evil\n\n   \npending\npending junk x\n");
+        assert!(p.devices.is_empty() && p.pending.is_empty());
+    }
+
+    /// Sol, 2d.3 review: a pending pairing is never trusted, survives a round
+    /// trip (so an unrelated update keeps it), blocks a confirmed entry of the
+    /// same device, goes with a forget, and older versions skip its line.
+    #[test]
+    fn pending_pairings_are_kept_but_never_trusted() {
+        let mut p = Paired::default();
+        p.add(id(1), "Mac");
+        p.set_pending(id(1), "New Mac"); // re-pair in flight
+        p.set_pending(id(2), "Phone"); // first pairing in flight
+        let mut back = Paired::parse(&p.render());
+        assert!(back.contains(&id(1)) && !back.trusts(&id(1)));
+        assert_eq!(back.name(&id(1)), "Mac");
+        assert!(!back.contains(&id(2)) && !back.trusts(&id(2)));
+        assert!(back.is_pending(&id(2)));
+        // What an older version keeps: the lines that start with a key.
+        let old: Vec<String> = p
+            .render()
+            .lines()
+            .filter(|l| l.split(' ').next().unwrap().parse::<EndpointId>().is_ok())
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(old, vec![format!("{} Mac", id(1))]);
+        assert!(back.confirm(id(2), "Phone", false));
+        assert!(back.trusts(&id(2)));
+        assert!(
+            !back.confirm(id(2), "Phone", false),
+            "nothing pending any more"
+        );
+        assert_eq!(
+            back.remove("new mac"),
+            1,
+            "a forget ends a pending pairing too"
+        );
+        assert!(!back.contains(&id(1)) && !back.is_pending(&id(1)));
     }
 
     #[test]

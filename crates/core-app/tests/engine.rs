@@ -93,6 +93,8 @@ fn options(name: &str) -> Options {
         beacon: None,
         host_window: Duration::from_secs(60),
         poll: Duration::from_millis(50),
+        paused: false,
+        passwords_off: false,
     }
 }
 
@@ -576,8 +578,9 @@ async fn a_pairing_not_confirmed_yet_cannot_sync() -> anyhow::Result<()> {
     let (jn, st, to, pin) = (j.clone(), store.clone(), addr.clone(), code.pin.clone());
     let joiner = tokio::spawn(async move { jn.pair_join(to, &pin, "joiner", &*st).await });
     tokio::task::spawn_blocking(move || saved_rx.recv_timeout(Duration::from_secs(20))).await??;
-    // A has stored J (and told it "saved"); J has not confirmed yet.
-    assert!(config::Paired::load(&a.dir)?.contains(&jid));
+    // A has stored J as pending (and told it "saved"); J has not confirmed yet.
+    let list = config::Paired::load(&a.dir)?;
+    assert!(list.is_pending(&jid) && !list.trusts(&jid));
     let (tx, mut rx) = j.connect_clip(addr).await?;
     let got = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
     assert!(
@@ -593,7 +596,8 @@ async fn a_pairing_not_confirmed_yet_cannot_sync() -> anyhow::Result<()> {
     // A takes its entry back.
     let mut gone = false;
     for _ in 0..100 {
-        if !config::Paired::load(&a.dir)?.contains(&jid) {
+        let list = config::Paired::load(&a.dir)?;
+        if !list.contains(&jid) && !list.is_pending(&jid) {
             gone = true;
             break;
         }
@@ -641,6 +645,10 @@ async fn passwords_off_when_save_fails() -> anyhow::Result<()> {
         .set_passwords(false)
         .expect_err("the save fails and must say so");
     assert!(format!("{err:#}").contains("could not be saved"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("saved (the next start"),
+        "no stray spaces in the text: {err:#}"
+    );
     assert!(!b.handle.status().passwords, "off must apply anyway");
     assert!(
         wait_status(&mut a, 10, |s| s.peer_passwords == Some(false)).await,
@@ -659,6 +667,38 @@ async fn passwords_off_when_save_fails() -> anyhow::Result<()> {
     assert!(b.handle.set_passwords(true).is_err());
     assert!(!b.handle.status().passwords, "on must not apply unsaved");
     stop(&[&a, &b]);
+    Ok(())
+}
+
+/// Fable/Sol, 2d.3 review: a restart (sleep and wake, the retry timer) must
+/// not bring back passwords the user turned off when that could not be saved,
+/// and must not run unpaused for a moment: both hold from the first status,
+/// before the engine thread runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_keeps_live_pause_and_passwords_off() -> anyhow::Result<()> {
+    let dir = fresh_dir("restart-live");
+    config::Settings { passwords: true }.save(&dir)?;
+    let first = start_dev(dir.clone(), options("restart-live"), TestClip::default())?;
+    assert!(first.handle.status().passwords, "on from the file");
+    break_settings(&dir);
+    assert!(first.handle.set_passwords(false).is_err());
+    first.handle.stop().await.map_err(anyhow::Error::msg)?;
+    // The file still says on.
+    std::fs::remove_dir_all(dir.join("settings.txt"))?;
+    config::Settings { passwords: true }.save(&dir)?;
+    let opts = Options {
+        paused: true,
+        passwords_off: true,
+        ..options("restart-live")
+    };
+    let again = start_dev(dir.clone(), opts, TestClip::default())?;
+    let s = again.status.borrow().clone();
+    assert!(!s.passwords, "the live choice wins over the stale file");
+    assert!(s.paused, "paused from the first moment");
+    // Turning them on again still saves.
+    again.handle.set_passwords(true)?;
+    assert!(config::Settings::load(&dir)?.passwords);
+    stop(&[&again]);
     Ok(())
 }
 
