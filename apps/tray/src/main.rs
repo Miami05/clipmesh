@@ -18,6 +18,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod lifecycle;
 mod power;
 mod status;
 
@@ -28,10 +29,11 @@ use std::time::{Duration, Instant};
 use core_app::config;
 use core_app::engine::{self, EngineHandle, Options, Status};
 use core_app::pair::JoinTarget;
+use lifecycle::{Lifecycle, Started};
 use serde::Serialize;
 use status::{
-    CONFIRM_TEXT, CONFIRM_TITLE, NOTICE_GAP, RateLimit, StatusDto, held_back_text, menu_text,
-    passwords_line, state_label,
+    CONFIRM_TEXT, CONFIRM_TITLE, NOTICE_GAP, RateLimit, StatusDto, held_back_holds, held_back_text,
+    menu_text, notices, passwords_line, state_label,
 };
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -54,11 +56,16 @@ const RETRY: Duration = Duration::from_secs(15);
 /// The app's state: the running engine, if any.
 struct AppState {
     dir: PathBuf,
-    engine: Mutex<Option<EngineHandle>>,
+    /// The running engine; halted while asleep or quitting. Starts and stops
+    /// are serialized (sleep vs. wake/retry).
+    life: Lifecycle<EngineHandle>,
     /// Why the engine is not running (e.g. "already running").
     start_error: Mutex<Option<String>>,
-    /// Asleep or quitting: do not start the engine again.
-    halted: Mutex<bool>,
+    /// The last change of "Also sync passwords" could not be saved (why).
+    save_error: Mutex<Option<String>>,
+    /// The last "Password not sent" text, shown in the menu and window too
+    /// (the OS notification can be missed, or not shown at all).
+    held_back: Mutex<Option<String>>,
     /// Pause, kept across a restart of the engine (sleep and wake).
     paused: Mutex<bool>,
     /// "Password not sent" notifications, at most one per [`NOTICE_GAP`]
@@ -74,39 +81,60 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl AppState {
     fn handle(&self) -> Result<EngineHandle, String> {
-        lock(&self.engine)
-            .clone()
+        self.life
+            .get()
             .ok_or_else(|| "clipmesh is not running".to_owned())
     }
 
     fn status(&self) -> Status {
-        lock(&self.engine)
-            .as_ref()
-            .map(|h| h.status())
-            .unwrap_or_default()
+        self.life.get().map(|h| h.status()).unwrap_or_default()
     }
 
     fn start_error(&self) -> Option<String> {
         lock(&self.start_error).clone()
+    }
+
+    fn notices(&self, s: &Status) -> Vec<String> {
+        notices(
+            s,
+            lock(&self.save_error).as_deref(),
+            lock(&self.held_back).as_deref(),
+        )
+    }
+
+    /// Remembers how the last passwords change went (shown until the next).
+    fn saved(&self, r: anyhow::Result<()>) {
+        let e = r.err().map(|e| format!("{e:#}"));
+        if let Some(e) = &e {
+            eprintln!("{e}");
+        }
+        *lock(&self.save_error) = e;
     }
 }
 
 /// Starts the engine (unless halted or running); on failure tries again later.
 fn start_engine(app: &AppHandle) {
     let state = app.state::<AppState>();
-    if *lock(&state.halted) || lock(&state.engine).is_some() {
-        return;
-    }
-    match engine::start(state.dir.clone(), Options::app()) {
-        Ok((handle, rx)) => {
-            if *lock(&state.paused) {
-                handle.pause(true);
-            }
-            *lock(&state.start_error) = None;
-            *lock(&state.engine) = Some(handle);
-            tauri::async_runtime::spawn(forward_status(app.clone(), rx));
+    let paused = *lock(&state.paused);
+    let mut status_rx = None;
+    let started = state.life.start(|| {
+        let (handle, rx) = engine::start(state.dir.clone(), Options::app())?;
+        if paused {
+            handle.pause(true);
         }
-        Err(e) => {
+        status_rx = Some(rx);
+        anyhow::Ok(handle)
+    });
+    // Outside the transition: redrawing may wait for the main thread.
+    match started {
+        Started::Skipped => {}
+        Started::Yes => {
+            *lock(&state.start_error) = None;
+            if let Some(rx) = status_rx {
+                tauri::async_runtime::spawn(forward_status(app.clone(), rx));
+            }
+        }
+        Started::Failed(e) => {
             *lock(&state.start_error) = Some(format!("{e:#}"));
             refresh(app);
             let app = app.clone();
@@ -120,16 +148,11 @@ fn start_engine(app: &AppHandle) {
 
 /// Stops the engine (wiping a received password first). `halt`: stay stopped.
 fn stop_engine(app: &AppHandle, limit: Duration, halt: bool) {
-    let state = app.state::<AppState>();
-    if halt {
-        *lock(&state.halted) = true;
-    }
-    let handle = lock(&state.engine).take();
-    if let Some(h) = handle
-        && let Err(e) = h.shutdown(limit)
-    {
-        eprintln!("{e:#}");
-    }
+    app.state::<AppState>().life.stop(halt, |h| {
+        if let Err(e) = h.shutdown(limit) {
+            eprintln!("{e:#}");
+        }
+    });
 }
 
 /// Keeps the tray and the window up to date with the engine's status, and
@@ -139,9 +162,19 @@ async fn forward_status(app: AppHandle, mut rx: tokio::sync::watch::Receiver<Sta
     let mut held_back = rx.borrow().passwords_held_back;
     loop {
         let s = rx.borrow_and_update().clone();
+        let new_held_back = s.passwords_held_back != held_back;
+        {
+            let state = app.state::<AppState>();
+            let mut text = lock(&state.held_back);
+            if new_held_back {
+                held_back = s.passwords_held_back;
+                *text = Some(held_back_text(s.held_back_by.as_deref()));
+            } else if text.is_some() && !held_back_holds(&s) {
+                *text = None;
+            }
+        }
         show_status(&app, &s);
-        if s.passwords_held_back != held_back {
-            held_back = s.passwords_held_back;
+        if new_held_back {
             notify_held_back(&app, s.held_back_by.as_deref());
         }
         if rx.changed().await.is_err() {
@@ -177,10 +210,10 @@ fn request_passwords(app: &AppHandle, on: bool) {
         return;
     }
     if !on {
-        if let Ok(h) = state.handle()
-            && let Err(e) = h.set_passwords(false)
-        {
-            eprintln!("{e:#}");
+        // Off applies at once even if it cannot be saved; then the menu and
+        // the window say so.
+        if let Ok(h) = state.handle() {
+            state.saved(h.set_passwords(false));
         }
         refresh(app);
         return;
@@ -210,11 +243,8 @@ fn request_passwords(app: &AppHandle, on: bool) {
                 *lock(&state.asking) = false;
                 // Fetched again: the engine may have restarted meanwhile
                 // (sleep and wake).
-                if yes
-                    && let Ok(h) = state.handle()
-                    && let Err(e) = h.set_passwords(true)
-                {
-                    eprintln!("{e:#}");
+                if yes && let Ok(h) = state.handle() {
+                    state.saved(h.set_passwords(true));
                 }
                 refresh(&app);
             }
@@ -228,15 +258,15 @@ fn refresh(app: &AppHandle) {
 }
 
 fn show_status(app: &AppHandle, s: &Status) {
-    let start_error = app.state::<AppState>().start_error();
-    let dto = StatusDto::new(s, start_error.as_deref());
+    let state = app.state::<AppState>();
+    let dto = StatusDto::new(s, state.start_error().as_deref(), state.notices(s));
     if let Some(tray) = app.tray_by_id(TRAY) {
         let icon = if s.connected.is_some() { GREEN } else { GREY };
         if let Ok(img) = Image::from_bytes(icon) {
             let _ = tray.set_icon(Some(img));
         }
         let _ = tray.set_tooltip(Some(format!("clipmesh - {}", dto.headline)));
-        match build_menu(app, s, &dto.headline) {
+        match build_menu(app, s, &dto.headline, &dto.notices) {
             Ok(menu) => {
                 let _ = tray.set_menu(Some(menu));
             }
@@ -246,7 +276,12 @@ fn show_status(app: &AppHandle, s: &Status) {
     let _ = app.emit("status", dto);
 }
 
-fn build_menu(app: &AppHandle, s: &Status, headline: &str) -> tauri::Result<Menu<tauri::Wry>> {
+fn build_menu(
+    app: &AppHandle,
+    s: &Status,
+    headline: &str,
+    notices: &[String],
+) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = Menu::new(app)?;
     menu.append(&MenuItem::with_id(
         app,
@@ -255,6 +290,15 @@ fn build_menu(app: &AppHandle, s: &Status, headline: &str) -> tauri::Result<Menu
         false,
         None::<&str>,
     )?)?;
+    for (i, n) in notices.iter().enumerate() {
+        menu.append(&MenuItem::with_id(
+            app,
+            format!("notice:{i}"),
+            menu_text(&format!("\u{26a0} {n}")),
+            false,
+            None::<&str>,
+        )?)?;
+    }
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     if s.devices.is_empty() {
         menu.append(&MenuItem::with_id(
@@ -378,7 +422,8 @@ fn quit(app: &AppHandle) {
 
 #[tauri::command]
 fn status(state: tauri::State<'_, AppState>) -> StatusDto {
-    StatusDto::new(&state.status(), state.start_error().as_deref())
+    let s = state.status();
+    StatusDto::new(&s, state.start_error().as_deref(), state.notices(&s))
 }
 
 #[derive(Serialize)]
@@ -470,9 +515,10 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             dir,
-            engine: Mutex::new(None),
+            life: Lifecycle::new(),
             start_error: Mutex::new(None),
-            halted: Mutex::new(false),
+            save_error: Mutex::new(None),
+            held_back: Mutex::new(None),
             paused: Mutex::new(false),
             notices: Mutex::new(RateLimit::new(NOTICE_GAP)),
             asking: Mutex::new(false),
@@ -498,7 +544,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let handle = app.handle().clone();
-            let menu = build_menu(&handle, &Status::default(), "Starting...")?;
+            let menu = build_menu(&handle, &Status::default(), "Starting...", &[])?;
             TrayIconBuilder::with_id(TRAY)
                 .icon(Image::from_bytes(GREY)?)
                 .tooltip("clipmesh")
@@ -509,11 +555,10 @@ fn main() {
             start_engine(&handle);
             let power_app = handle.clone();
             power::watch(move |sleeping| {
-                let state = power_app.state::<AppState>();
                 if sleeping {
                     stop_engine(&power_app, SLEEP_LIMIT, true);
                 } else {
-                    *lock(&state.halted) = false;
+                    power_app.state::<AppState>().life.resume();
                     start_engine(&power_app);
                 }
             });

@@ -33,6 +33,16 @@ function render(s) {
   $("headline").textContent = s.headline;
   $("dot").classList.toggle("on", !!s.connected);
 
+  // Save errors, "pair again", a held-back password: shown until over.
+  const notices = $("notices");
+  notices.replaceChildren();
+  for (const n of s.notices || []) {
+    const li = document.createElement("li");
+    li.textContent = n;
+    notices.append(li);
+  }
+  notices.hidden = !(s.notices && s.notices.length);
+
   // Always the engine's value: switching on waits for the confirmation, and a
   // "Cancel" leaves it off.
   $("passwords").checked = !!s.passwords;
