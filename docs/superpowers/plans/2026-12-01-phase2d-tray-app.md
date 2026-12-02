@@ -136,6 +136,12 @@
     - a busy device does not look connected to a second one, which gets its turn later.
   - Also: `pause_and_resume_between_two_looks_still_counts`, the `FileStore` undo test and the tray status tests.
 - **Local check (Windows):** the app starts (scratch config folder), and `clipd sync` is refused with "already running". A second launch shows the window, `--quit` ends the app in about 1 s, and `clipd sync` starts afterwards.
+- **Fable review (2026-12-02), fixed:**
+  - Pause counter vs. passwords: the sync `select!` is now `biased` (settings first), and nothing is sent while a pause count is unseen. Test `password_copied_during_unseen_pause_stays_here`.
+  - Two attempts of one device against one code: the host shares one `FileStore` per code; the entry from before is restored only when the last open save is taken back.
+  - Host cancelled or quit at the last step: the joiner takes its own save back when its `saved` cannot be sent or the host closes with anything but `CLOSE_OK` (silence still keeps it, as documented).
+  - The Show code pane hides the code whenever the engine leaves "waiting" (joining, idle).
+  - `clipmesh-tray --quit` with no copy running exits before the engine starts.
 - **Not done / known:**
   - The macOS-only code (`power.rs` NSWorkspace part, `set_activation_policy`) has not been compiled locally. CI on macOS is its first compile.
   - Windows does not tighten the config folder's access list yet (Unix sets 0700/0600). Still open.
