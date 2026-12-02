@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>clipmesh</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <span id="dot" class="dot"></span>
+    <span id="headline">Starting...</span>
+  </header>
+
+  <section>
+    <h2>Pair a new device</h2>
+    <div class="tabs" role="tablist">
+      <button id="tab-show" class="tab active" role="tab">Show code</button>
+      <button id="tab-enter" class="tab" role="tab">Enter code</button>
+    </div>
+
+    <div id="pane-show" class="pane">
+      <p class="hint">Show a code here and type it on the other device.</p>
+      <button id="show-code" class="primary">Show a code</button>
+      <div id="code-box" hidden>
+        <div id="pin" class="pin" aria-live="polite"></div>
+        <p class="hint">Not on the same network? The other device also needs this connection code:</p>
+        <code id="conn-code" class="conn"></code>
+        <button id="cancel" class="link">Cancel</button>
+      </div>
+    </div>
+
+    <div id="pane-enter" class="pane" hidden>
+      <p class="hint">Type the 6 digits shown on the other device.</p>
+      <div id="boxes" class="boxes">
+        <input inputmode="numeric" maxlength="1" aria-label="digit 1">
+        <input inputmode="numeric" maxlength="1" aria-label="digit 2">
+        <input inputmode="numeric" maxlength="1" aria-label="digit 3">
+        <input inputmode="numeric" maxlength="1" aria-label="digit 4">
+        <input inputmode="numeric" maxlength="1" aria-label="digit 5">
+        <input inputmode="numeric" maxlength="1" aria-label="digit 6">
+      </div>
+      <details>
+        <summary>Not on the same network?</summary>
+        <input id="conn-input" class="conn-input" placeholder="connection code of the other device" spellcheck="false">
+      </details>
+      <button id="pair" class="primary" disabled>Pair</button>
+    </div>
+
+    <p id="message" class="message" aria-live="polite"></p>
+  </section>
+
+  <section>
+    <h2>Devices</h2>
+    <ul id="devices" class="devices"></ul>
+  </section>
+
+  <script src="app.js"></script>
+</body>
+</html>

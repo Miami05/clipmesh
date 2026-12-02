@@ -1,0 +1,172 @@
+// clipmesh pairing window. Plain JS, no bundler. Everything that comes from
+// other devices (names) is set with textContent, never as HTML.
+"use strict";
+
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+
+const $ = (id) => document.getElementById(id);
+const boxes = Array.from(document.querySelectorAll("#boxes input"));
+
+function say(text, isError) {
+  const m = $("message");
+  m.textContent = text || "";
+  m.classList.toggle("error", !!isError);
+}
+
+function tab(show) {
+  $("tab-show").classList.toggle("active", show);
+  $("tab-enter").classList.toggle("active", !show);
+  $("pane-show").hidden = !show;
+  $("pane-enter").hidden = show;
+  say("");
+}
+
+// ---- status ----
+
+let lastPairing = "idle";
+
+function render(s) {
+  $("headline").textContent = s.headline;
+  $("dot").classList.toggle("on", !!s.connected);
+
+  const list = $("devices");
+  list.replaceChildren();
+  if (s.devices.length === 0) {
+    const li = document.createElement("li");
+    li.className = "empty";
+    li.textContent = "No devices yet - pair one above.";
+    list.append(li);
+  }
+  for (const d of s.devices) {
+    const li = document.createElement("li");
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = d.name;
+    name.title = d.id;
+    const state = document.createElement("span");
+    state.className = "state";
+    state.textContent = d.state;
+    li.append(name, state);
+    if (d.paired) {
+      const b = document.createElement("button");
+      b.textContent = "Forget";
+      b.addEventListener("click", async () => {
+        if (!confirm(`Forget ${d.name}? It will no longer sync with this device.`)) return;
+        try {
+          await invoke("forget", { id: d.id });
+        } catch (e) {
+          say(String(e), true);
+        }
+      });
+      li.append(b);
+    }
+    list.append(li);
+  }
+
+  // Pairing outcome (for a code shown here; "Enter code" reports directly).
+  if (s.pairing !== lastPairing) {
+    if (s.pairing === "paired" && lastPairing === "waiting") {
+      $("code-box").hidden = true;
+      say(`Paired with ${s.pairing_detail}.`);
+    } else if (s.pairing === "failed" && lastPairing === "waiting") {
+      $("code-box").hidden = true;
+      say(s.pairing_detail, true);
+    }
+    lastPairing = s.pairing;
+  }
+}
+
+// ---- show a code ----
+
+$("show-code").addEventListener("click", async () => {
+  say("");
+  try {
+    const c = await invoke("show_code");
+    $("pin").textContent = `${c.pin.slice(0, 3)} ${c.pin.slice(3)}`;
+    $("conn-code").textContent = c.code;
+    $("code-box").hidden = false;
+    lastPairing = "waiting";
+    say("Waiting for the other device (up to 5 minutes)...");
+  } catch (e) {
+    say(String(e), true);
+  }
+});
+
+$("cancel").addEventListener("click", async () => {
+  await invoke("cancel_pairing");
+  $("code-box").hidden = true;
+  say("");
+});
+
+// ---- enter a code (6 boxes) ----
+
+function pinValue() {
+  return boxes.map((b) => b.value).join("");
+}
+
+function updatePairButton() {
+  $("pair").disabled = !/^\d{6}$/.test(pinValue());
+}
+
+function fillFrom(index, digits) {
+  for (let i = 0; i < digits.length && index + i < boxes.length; i++) {
+    boxes[index + i].value = digits[i];
+  }
+  const next = Math.min(index + digits.length, boxes.length - 1);
+  boxes[next].focus();
+  updatePairButton();
+}
+
+boxes.forEach((box, i) => {
+  box.addEventListener("input", () => {
+    const digits = box.value.replace(/\D/g, "");
+    box.value = "";
+    if (digits) fillFrom(i, digits);
+    updatePairButton();
+  });
+  box.addEventListener("keydown", (e) => {
+    if (e.key === "Backspace" && !box.value && i > 0) {
+      boxes[i - 1].value = "";
+      boxes[i - 1].focus();
+      updatePairButton();
+      e.preventDefault();
+    } else if (e.key === "Enter" && !$("pair").disabled) {
+      $("pair").click();
+    }
+  });
+  box.addEventListener("paste", (e) => {
+    const digits = (e.clipboardData.getData("text") || "").replace(/\D/g, "");
+    if (digits) {
+      e.preventDefault();
+      fillFrom(i, digits);
+    }
+  });
+});
+
+$("pair").addEventListener("click", async () => {
+  const pin = pinValue();
+  const code = $("conn-input").value.trim() || null;
+  $("pair").disabled = true;
+  say(code ? "Connecting to the other device..." : "Looking for the other device on this network...");
+  try {
+    const name = await invoke("enter_code", { pin, code });
+    boxes.forEach((b) => (b.value = ""));
+    say(`Paired with ${name}.`);
+  } catch (e) {
+    say(String(e), true);
+  } finally {
+    updatePairButton();
+  }
+});
+
+// ---- start ----
+
+$("tab-show").addEventListener("click", () => tab(true));
+$("tab-enter").addEventListener("click", () => {
+  tab(false);
+  boxes[0].focus();
+});
+
+listen("status", (event) => render(event.payload));
+invoke("status").then(render).catch((e) => say(String(e), true));
