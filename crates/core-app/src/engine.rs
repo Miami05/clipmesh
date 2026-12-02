@@ -40,6 +40,11 @@ pub struct Status {
     pub passwords_held_back: u64,
     /// The device the last password was held back for.
     pub held_back_by: Option<String>,
+    /// A paired device that refused us as unknown: it forgot this device, so
+    /// the two must pair again. Not dialled for a while (see
+    /// [`REFUSED_BACKOFF`]); cleared by a new pairing, a forget, or a session
+    /// with it.
+    pub refused_by: Option<String>,
     /// Every paired device, then every unpaired clipmesh device nearby.
     pub devices: Vec<DeviceStatus>,
     /// Pause is on: nothing is sent or applied.
@@ -209,6 +214,8 @@ struct Shared {
     status: watch::Sender<Status>,
     /// Bumped whenever the paired list changes (pairing, forget).
     paired_rev: watch::Sender<u64>,
+    /// Pairings not confirmed by the other side yet: never trusted for sync.
+    provisional: pair::Provisional,
 }
 
 struct Inner {
@@ -265,6 +272,7 @@ where
         ctl,
         status,
         paired_rev,
+        provisional: pair::Provisional::default(),
     });
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
     let (stop, stop_rx) = watch::channel(false);
@@ -341,12 +349,33 @@ impl EngineHandle {
     /// "Also sync passwords". The peer learns it at once; off clears a received
     /// password right away. Saved for the next start (app mode, see
     /// [`Options::passwords`]).
+    ///
+    /// Fails closed: off always takes effect at once, also when the setting
+    /// cannot be saved (the `Err` then says so; the next start may read "on").
+    /// On takes effect only once it is saved.
     pub fn set_passwords(&self, on: bool) -> anyhow::Result<()> {
-        if self.shared().opts.passwords.is_none() {
-            config::Settings { passwords: on }.save(&self.shared().dir)?;
+        let apply = || {
+            self.shared().ctl.send_modify(|c| c.passwords = on);
+            self.shared().status.send_modify(|s| s.passwords = on);
+        };
+        if !on {
+            // Fail closed: off (and the wipe it brings) before anything else.
+            apply();
         }
-        self.shared().ctl.send_modify(|c| c.passwords = on);
-        self.shared().status.send_modify(|s| s.passwords = on);
+        if self.shared().opts.passwords.is_none() {
+            config::Settings { passwords: on }
+                .save(&self.shared().dir)
+                .map_err(|e| {
+                    e.context(if on {
+                        "passwords stay off: the setting could not be saved"
+                    } else {
+                        "passwords are off now, but the setting could not be saved                          (the next start may turn them on again)"
+                    })
+                })?;
+        }
+        if on {
+            apply();
+        }
         Ok(())
     }
 
@@ -671,6 +700,7 @@ async fn commands(
                     pin,
                     inbox,
                     opts.host_window,
+                    shared.provisional.clone(),
                 );
                 let (shared, host_inbox) = (shared.clone(), host_inbox.clone());
                 pairing.task = Some(tokio::spawn(async move {
@@ -701,6 +731,7 @@ async fn commands(
                         target,
                         &pin,
                         shared.opts.beacon,
+                        shared.provisional.clone(),
                     )
                     .await;
                     finish_pairing(&shared, &r);
@@ -834,6 +865,56 @@ async fn track_devices(
 /// Pause before dialling the paired devices again.
 const REDIAL: Duration = Duration::from_secs(5);
 
+/// How long a paired device that refused us as unknown ("pair again") is not
+/// dialled. A new pairing or a forget ends the wait at once.
+pub const REFUSED_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Trusted for sync: paired, and not a pairing still waiting for the other
+/// side's confirmation.
+fn trusted(paired: &config::Paired, provisional: &pair::Provisional, id: &EndpointId) -> bool {
+    paired.contains(id) && !provisional.contains(id)
+}
+
+/// Paired devices that refused us as unknown: how often in a row, and until
+/// when they are not dialled.
+///
+/// The first refusal is retried soon and not reported: right after a pairing
+/// the other side may still hold us as provisional for a moment (its
+/// confirmation is on the way). From the second on it really forgot us: the
+/// app says "pair again" and the device is left alone for [`REFUSED_BACKOFF`].
+#[derive(Default)]
+struct Refused(std::collections::HashMap<EndpointId, (tokio::time::Instant, u32)>);
+
+impl Refused {
+    /// Notes a refusal; true if it is to be reported ("pair again").
+    fn note(&mut self, id: EndpointId, now: tokio::time::Instant) -> bool {
+        let e = self.0.entry(id).or_insert((now, 0));
+        e.1 += 1;
+        let report = e.1 > 1;
+        e.0 = now + if report { REFUSED_BACKOFF } else { REDIAL };
+        report
+    }
+
+    /// True if `id` may be dialled (its wait, if any, ran out).
+    fn may_dial(&self, id: &EndpointId, now: tokio::time::Instant) -> bool {
+        self.0.get(id).is_none_or(|(until, _)| *until <= now)
+    }
+
+    /// When the next wait that is still running ends, if any.
+    fn next_end(&self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        self.0.values().map(|(u, _)| *u).filter(|u| *u > now).min()
+    }
+
+    /// A real session with `id`: its refusals are over.
+    fn answered(&mut self, id: &EndpointId) {
+        self.0.remove(id);
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 async fn serve<C: EngineClipboard>(
     node: &Node,
     shared: &Shared,
@@ -842,26 +923,40 @@ async fn serve<C: EngineClipboard>(
 ) -> anyhow::Result<()> {
     let dir = &shared.dir;
     let status = &shared.status;
+    let provisional = &shared.provisional;
     let opts = SyncOptions {
         poll: shared.opts.poll,
         ..SyncOptions::default()
     };
     let mut paired_rev = shared.paired_rev.subscribe();
+    let mut seen_rev = *paired_rev.borrow();
     let me = node.endpoint_id();
     let mut round = 0usize;
+    let mut refused = Refused::default();
     'rounds: loop {
         // Re-read the list every time: a device removed with  clipd forget  (or
         // newly paired) counts at once, without restarting sync.
-        paired_rev.borrow_and_update();
+        let rev = *paired_rev.borrow_and_update();
+        if rev != seen_rev {
+            // Paired again or forgotten: a refusal from before no longer holds.
+            seen_rev = rev;
+            refused.clear();
+            status.send_if_modified(|s| s.refused_by.take().is_some());
+        }
         let paired = config::Paired::load(dir)?;
+        let now = tokio::time::Instant::now();
         // Of two paired devices, the one with the smaller key dials and the other
-        // waits, so they never open two connections to each other.
+        // waits, so they never open two connections to each other. A device that
+        // refused us lately is left alone for a while.
         let dial: Vec<EndpointId> = paired
             .devices
             .iter()
             .map(|d| d.id)
             .filter(|id| me.as_bytes() < id.as_bytes())
+            .filter(|id| trusted(&paired, provisional, id))
+            .filter(|id| refused.may_dial(id, now))
             .collect();
+        let retry_at = refused.next_end(now);
         round = round.wrapping_add(1);
         let (tx, rx) = {
             // Pinned outside the accept loop, so incoming attempts (even refused
@@ -872,7 +967,7 @@ async fn serve<C: EngineClipboard>(
                     conn = incoming.recv() => {
                         let Some(conn) = conn else { return Ok(()) };
                         let fresh = config::Paired::load(dir)?;
-                        match conn.clip_channel_from(|id| fresh.contains(id)).await {
+                        match conn.clip_channel_from(|id| trusted(&fresh, provisional, id)).await {
                             Ok(ch) => break ch,
                             Err(e) => eprintln!("{}", printable(&format!("{e:#}"))),
                         }
@@ -880,6 +975,10 @@ async fn serve<C: EngineClipboard>(
                     ch = &mut dialing => break ch,
                     // Paired list changed (a new device to dial): start over.
                     _ = paired_rev.changed() => continue 'rounds,
+                    // A device that refused us may be dialled again.
+                    _ = tokio::time::sleep_until(retry_at.unwrap_or(now)), if retry_at.is_some() => {
+                        continue 'rounds
+                    }
                 }
             }
         };
@@ -887,7 +986,7 @@ async fn serve<C: EngineClipboard>(
         // Check again right before syncing: the device may have been forgotten
         // while we were dialling it.
         let now = config::Paired::load(dir)?;
-        if !now.contains(&peer_id) {
+        if !trusted(&now, provisional, &peer_id) {
             tx.close();
             continue;
         }
@@ -914,12 +1013,29 @@ async fn serve<C: EngineClipboard>(
         // The forgotten branch drops the session before it can clean up.
         clip.wipe_secret();
         status.send_modify(clear_connected);
-        match result {
-            Ok(()) => eprintln!("stopped syncing with {peer}"),
-            Err(_) if link.was_refused() => {
-                eprintln!("{peer} does not know this device any more - pair again")
+        if link.was_refused() {
+            // It forgot us: say so (also in the status, for the app), and do
+            // not dial it again and again.
+            if refused.note(peer_id, tokio::time::Instant::now()) {
+                eprintln!("{peer} does not know this device any more - pair again");
+                status.send_modify(|s| s.refused_by = Some(peer.clone()));
             }
-            Err(e) => eprintln!("lost {peer}: {}", printable(&format!("{e:#}"))),
+        } else {
+            if link.answered() {
+                // A real session: a refusal from before is over.
+                refused.answered(&peer_id);
+                status.send_if_modified(|s| {
+                    let was = s.refused_by.as_deref() == Some(peer.as_str());
+                    if was {
+                        s.refused_by = None;
+                    }
+                    was
+                });
+            }
+            match result {
+                Ok(()) => eprintln!("stopped syncing with {peer}"),
+                Err(e) => eprintln!("lost {peer}: {}", printable(&format!("{e:#}"))),
+            }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -1040,5 +1156,32 @@ mod tests {
         assert_eq!(list[3].id, id(9));
         assert!(list[3].name.starts_with("device "));
         assert_eq!(list.len(), 4);
+    }
+    /// A device that refused us is retried soon once, then left alone for a
+    /// while (and reported).
+    #[test]
+    fn a_refusing_device_is_left_alone_for_a_while() {
+        let t0 = tokio::time::Instant::now();
+        let mut r = Refused::default();
+        assert!(r.may_dial(&id(1), t0));
+        assert_eq!(r.next_end(t0), None);
+        // First refusal: maybe still provisional there; retried after REDIAL.
+        assert!(!r.note(id(1), t0), "the first refusal is not reported");
+        assert!(!r.may_dial(&id(1), t0 + Duration::from_secs(1)));
+        assert!(r.may_dial(&id(2), t0), "only the device that refused");
+        assert_eq!(r.next_end(t0), Some(t0 + REDIAL));
+        let t1 = t0 + REDIAL;
+        assert!(r.may_dial(&id(1), t1));
+        assert_eq!(r.next_end(t1), None, "the wait ran out");
+        // Second: reported, and a long wait.
+        assert!(r.note(id(1), t1));
+        assert!(!r.may_dial(&id(1), t1 + REFUSED_BACKOFF - Duration::from_millis(1)));
+        assert!(r.may_dial(&id(1), t1 + REFUSED_BACKOFF));
+        assert!(r.note(id(1), t1), "still refusing: still reported");
+        // A real session ends it; so does a new pairing or forget.
+        r.answered(&id(1));
+        assert!(r.may_dial(&id(1), t1) && !r.note(id(1), t1));
+        r.clear();
+        assert!(r.may_dial(&id(1), t0));
     }
 }
