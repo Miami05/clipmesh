@@ -223,12 +223,35 @@ async fn host_exchange(
         let _ = write(send, FAILED).await;
         return Err(e.context("could not save the pairing"));
     }
+    // From here on, every way out except J's "saved" takes the entry back:
+    // an error, the timeout, or the attempt being cancelled (dropped).
+    let mut guard = Undo {
+        store,
+        paired: Some(paired),
+    };
     write(send, SAVED).await?;
     match read(recv).await {
-        Ok(answer) if answer == SAVED => Ok(paired),
-        _ => {
-            store.undo(&paired);
-            bail!("the other device did not save the pairing - try again")
+        Ok(answer) if answer == SAVED => Ok(guard.keep()),
+        _ => bail!("the other device did not save the pairing - try again"),
+    }
+}
+
+/// Takes back a host-side save unless [`Undo::keep`] is called.
+struct Undo<'a, S: PairStore> {
+    store: &'a S,
+    paired: Option<Paired>,
+}
+
+impl<S: PairStore> Undo<'_, S> {
+    fn keep(&mut self) -> Paired {
+        self.paired.take().expect("kept once")
+    }
+}
+
+impl<S: PairStore> Drop for Undo<'_, S> {
+    fn drop(&mut self) {
+        if let Some(p) = self.paired.take() {
+            self.store.undo(&p);
         }
     }
 }

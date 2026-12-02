@@ -425,3 +425,37 @@ async fn every_wrong_code_counts_and_stalls_do_not() -> anyhow::Result<()> {
     stop(&[&a, &b]);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_device_does_not_look_connected_to_a_second_one() -> anyhow::Result<()> {
+    // Roles by key, so that C is the one that dials A (smaller key dials).
+    let mut dirs: Vec<(EndpointId, PathBuf)> = ["busy-1", "busy-2", "busy-3"]
+        .iter()
+        .map(|n| {
+            let d = fresh_dir(n);
+            (config::device_key(&d).unwrap().public(), d)
+        })
+        .collect();
+    dirs.sort_by(|x, y| x.0.as_bytes().cmp(y.0.as_bytes()));
+    let start =
+        |i: usize, name: &str| start_dev(dirs[i].1.clone(), options(name), TestClip::default());
+    let mut c = start(0, "busy-c")?;
+    let mut b = start(1, "busy-b")?;
+    let mut a = start(2, "busy-a")?;
+    pair(&a, &b).await?;
+    assert!(connected(&mut a, &mut b).await);
+    pair(&a, &c).await?;
+    // C keeps dialling A, which is busy with B: C must never show "connected".
+    let aid = a.id;
+    let seen = wait_status(&mut c, 8, |s| s.connected_id == Some(aid)).await;
+    assert!(!seen, "C must not look connected to a device busy with B");
+    assert_eq!(a.handle.status().connected_id, Some(b.id));
+    // Once B goes away, C gets its turn.
+    b.handle.shutdown(Duration::from_secs(10))?;
+    assert!(
+        wait_status(&mut c, 30, |s| s.connected_id == Some(aid)).await,
+        "C connects once A is free"
+    );
+    stop(&[&a, &b, &c]);
+    Ok(())
+}

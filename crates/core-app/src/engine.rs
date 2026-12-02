@@ -870,17 +870,19 @@ async fn serve<C: EngineClipboard>(
         }
         let peer = printable(&now.name(&peer_id));
         let link = tx.link();
-        eprintln!("syncing with {peer} - copy something on either device");
-        status.send_modify(|s| {
-            s.connected = Some(peer.clone());
-            s.connected_id = Some(peer_id);
-        });
         let result = tokio::select! {
             r = run_sync_live(&mut *clip, tx, rx, opts, shared.ctl.subscribe()) => r,
             _ = forgotten(dir, peer_id) => {
                 eprintln!("{peer} was removed from the paired devices - stopped syncing with it");
                 Ok(())
             }
+            // "Connected" only once the other side really syncs with us: a
+            // device busy with another one lets the connection in, then turns
+            // it away without ever answering.
+            _ = announce_when_answered(&link, status, &peer, peer_id) => Ok(()),
+            // One peer at a time: others are turned away at once ("busy"), so
+            // their dial fails instead of waiting in a queue.
+            _ = turn_away_others(&mut incoming) => Ok(()),
         };
         // The forgotten branch drops the session before it can clean up.
         clip.wipe_secret();
@@ -897,6 +899,33 @@ async fn serve<C: EngineClipboard>(
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+/// Sets `connected` once the peer has answered, then waits forever.
+async fn announce_when_answered(
+    link: &core_net::ClipLink,
+    status: &watch::Sender<Status>,
+    peer: &str,
+    peer_id: EndpointId,
+) {
+    while !link.answered() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eprintln!("syncing with {peer} - copy something on either device");
+    status.send_modify(|s| {
+        s.connected = Some(peer.to_owned());
+        s.connected_id = Some(peer_id);
+    });
+    std::future::pending().await
+}
+
+/// Turns away every clip connection that arrives (during a session). Never
+/// returns, also not when the queue closes (the session ends on its own).
+async fn turn_away_others(incoming: &mut mpsc::Receiver<Accepted>) {
+    while let Some(conn) = incoming.recv().await {
+        conn.turn_away("busy with another device");
+    }
+    std::future::pending().await
 }
 
 /// Resolves once `id` is no longer in the paired list (checked every second).

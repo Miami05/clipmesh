@@ -49,10 +49,20 @@ function render(s) {
     state.textContent = d.state;
     li.append(name, state);
     if (d.paired) {
+      // In-page confirmation: the webview's confirm() is not available
+      // everywhere (macOS WKWebView in wry).
       const b = document.createElement("button");
       b.textContent = "Forget";
       b.addEventListener("click", async () => {
-        if (!confirm(`Forget ${d.name}? It will no longer sync with this device.`)) return;
+        if (b.dataset.armed !== "1") {
+          b.dataset.armed = "1";
+          b.textContent = "Click again to forget";
+          setTimeout(() => {
+            b.dataset.armed = "";
+            b.textContent = "Forget";
+          }, 4000);
+          return;
+        }
         try {
           await invoke("forget", { id: d.id });
         } catch (e) {
