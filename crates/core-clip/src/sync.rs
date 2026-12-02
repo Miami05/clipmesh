@@ -172,9 +172,14 @@ pub async fn run_sync_live<C: Clipboard>(
                         );
                         continue;
                     }
+                    // Just resumed and the clipboard could not be read yet: what is
+                    // there may have been copied while paused, so it is not flushed.
+                    if resync {
+                        resync = !reseed(&mut clip, &mut guard);
+                    }
                     // A local copy made since the last poll must go out first,
                     // or the incoming clip would overwrite it unseen.
-                    if let Err(e) =
+                    if !resync && let Err(e) =
                         send_local_change(&mut clip, &mut guard, &mut pending, &mut out, true).await
                     {
                         break Err(e);
@@ -398,7 +403,7 @@ async fn sensitive_copy(
     guard: &mut LoopGuard,
     out: &mut Outbox<'_>,
 ) -> anyhow::Result<()> {
-    if !guard.is_new(text) {
+    if !guard.is_new(text) || out.paused() {
         return Ok(());
     }
     if out.passwords() && out.tx.peer_accepts_passwords() {
