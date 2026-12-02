@@ -7,7 +7,7 @@
 //! joiner also needs the long connection code. The broadcast is only a hint —
 //! who may pair is decided by the 6-digit code.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,22 +58,30 @@ pub enum JoinTarget {
 
 /// Stores a pairing in the paired-devices file; can take it back, restoring a
 /// name the device had before (re-pairing a known device must not unpair it).
+///
+/// One store is shared by all attempts against one shown code. Per device it
+/// remembers the entry from before the first save and how many saves are not
+/// taken back yet; only when the last one is taken back is that entry restored.
+/// So a failing or cancelled attempt never removes what a parallel attempt of
+/// the same device stored and kept.
 pub(crate) struct FileStore {
     dir: PathBuf,
-    before: Mutex<Option<Option<String>>>,
+    /// Per device: the entry before the first open save, and open saves.
+    open: Mutex<HashMap<EndpointId, (Option<String>, usize)>>,
 }
 
 impl FileStore {
     pub(crate) fn new(dir: &Path) -> Self {
         Self {
             dir: dir.to_path_buf(),
-            before: Mutex::new(None),
+            open: Mutex::new(HashMap::new()),
         }
     }
 }
 
 impl PairStore for FileStore {
     fn save(&self, peer: &Paired) -> anyhow::Result<()> {
+        let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
         let before = config::Paired::update(&self.dir, |list| {
             let old = list
                 .devices
@@ -83,12 +91,20 @@ impl PairStore for FileStore {
             list.add(peer.id, &peer.name);
             (old, true)
         })?;
-        *self.before.lock().unwrap_or_else(|p| p.into_inner()) = Some(before);
+        open.entry(peer.id).or_insert((before, 0)).1 += 1;
         Ok(())
     }
 
     fn undo(&self, peer: &Paired) {
-        let Some(before) = self.before.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+        let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((_, count)) = open.get_mut(&peer.id) else {
+            return;
+        };
+        *count -= 1;
+        if *count > 0 {
+            return; // another attempt's save still stands (or was kept)
+        }
+        let Some((before, _)) = open.remove(&peer.id) else {
             return;
         };
         let undone = config::Paired::update(&self.dir, |list| {
@@ -116,6 +132,8 @@ pub(crate) async fn host(
     window: Duration,
 ) -> anyhow::Result<Paired> {
     let guesses = Arc::new(AtomicU32::new(MAX_FAILED));
+    // Shared, so attempts of the same device cannot undo each other's save.
+    let store = Arc::new(FileStore::new(&dir));
     let mut attempts: JoinSet<anyhow::Result<Paired>> = JoinSet::new();
     // Running attempts, oldest first, with "has guessed" flags.
     let mut live: VecDeque<(tokio::task::Id, tokio::task::AbortHandle, Arc<AtomicBool>)> =
@@ -147,7 +165,8 @@ pub(crate) async fn host(
                     }
                 }
                 let guessed = Arc::new(AtomicBool::new(false));
-                let (node, pin, name, dir) = (node.clone(), pin.clone(), name.clone(), dir.clone());
+                let (node, pin, name, store) =
+                    (node.clone(), pin.clone(), name.clone(), store.clone());
                 let (left, flag) = (guesses.clone(), guessed.clone());
                 let handle = attempts.spawn(async move {
                     let reserve = move || {
@@ -156,7 +175,7 @@ pub(crate) async fn host(
                         left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                             .is_ok()
                     };
-                    node.pair_host(conn, &pin, &name, reserve, &FileStore::new(&dir)).await
+                    node.pair_host(conn, &pin, &name, reserve, &*store).await
                 });
                 live.push_back((handle.id(), handle, guessed));
             }
@@ -354,6 +373,43 @@ mod tests {
         s.save(&fresh).unwrap();
         s.undo(&fresh);
         assert!(!config::Paired::load(&dir).unwrap().contains(&id(2)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two attempts of the same device against one code (Fable, 2d.3 review):
+    /// the failing one's undo must not remove what the kept one stored, and
+    /// when both are taken back the entry from before comes back.
+    #[test]
+    fn parallel_attempts_of_one_device_do_not_undo_each_other() {
+        let dir = std::env::temp_dir().join(format!("clipmesh-undo2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = FileStore::new(&dir);
+        let peer = Paired {
+            id: id(3),
+            name: "Joiner".into(),
+        };
+        s.save(&peer).unwrap(); // attempt 1, before = not paired
+        s.save(&peer).unwrap(); // attempt 2, kept (never undone)
+        s.undo(&peer); // attempt 1 is cancelled
+        assert!(
+            config::Paired::load(&dir).unwrap().contains(&id(3)),
+            "the kept attempt's entry must stay"
+        );
+        // Both taken back: back to not paired.
+        let s = FileStore::new(&dir);
+        let other = Paired {
+            id: id(4),
+            name: "Other".into(),
+        };
+        s.save(&other).unwrap();
+        s.save(&other).unwrap();
+        s.undo(&other);
+        assert!(config::Paired::load(&dir).unwrap().contains(&id(4)));
+        s.undo(&other);
+        assert!(!config::Paired::load(&dir).unwrap().contains(&id(4)));
+        // An undo without a save does nothing.
+        s.undo(&other);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
