@@ -187,12 +187,20 @@ async fn join_exchange(
         let _ = write(send, FAILED).await;
         return Err(e.context("could not save the pairing"));
     }
+    // From here every way out (also this future being dropped: cancelled,
+    // replaced by a new pairing) either keeps or takes back the save, so it
+    // never stays provisional.
+    let mut guard = JoinGuard {
+        store,
+        paired: Some(paired),
+        sent: false,
+    };
     if let Err(e) = write(send, SAVED).await {
         // H is gone (cancelled, quit) and cannot have read it: H takes its
-        // entry back, so we do too.
-        store.undo(&paired);
+        // entry back, so we do too (the guard).
         return Err(e.context("the other device stopped pairing - try again"));
     }
+    guard.sent = true;
     let _ = send.finish();
     // Wait (bounded) until H has read it and closes, so our own close does not
     // cut the frame off. H closes with CLOSE_OK only after it read our `saved`
@@ -203,12 +211,44 @@ async fn join_exchange(
         Ok(ConnectionError::ApplicationClosed(ApplicationClose { error_code, .. }))
             if error_code != VarInt::from_u32(CLOSE_OK) =>
         {
-            store.undo(&paired);
+            guard.undo();
             bail!("the other device stopped pairing - try again");
         }
-        _ => {
-            store.keep(&paired);
-            Ok(paired)
+        _ => Ok(guard.keep()),
+    }
+}
+
+/// The joiner's save: taken back if dropped before our `saved` went out,
+/// kept (as on silence from H) if dropped after it.
+struct JoinGuard<'a, S: PairStore> {
+    store: &'a S,
+    paired: Option<Paired>,
+    sent: bool,
+}
+
+impl<S: PairStore> JoinGuard<'_, S> {
+    fn keep(&mut self) -> Paired {
+        let p = self.paired.take().expect("ended once");
+        self.store.keep(&p);
+        p
+    }
+
+    fn undo(&mut self) {
+        if let Some(p) = self.paired.take() {
+            self.store.undo(&p);
+        }
+    }
+}
+
+impl<S: PairStore> Drop for JoinGuard<'_, S> {
+    fn drop(&mut self) {
+        if self.paired.is_none() {
+            return;
+        }
+        if self.sent {
+            self.keep();
+        } else {
+            self.undo();
         }
     }
 }

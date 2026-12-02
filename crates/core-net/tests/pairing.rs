@@ -230,6 +230,61 @@ async fn host_cancelled_before_the_joiner_confirmed_keeps_nothing() -> anyhow::R
     Ok(())
 }
 
+/// A host store whose `keep` takes its time, so the host closes late.
+struct SlowKeep(Store);
+
+impl PairStore for SlowKeep {
+    fn save(&self, peer: &Paired) -> anyhow::Result<()> {
+        self.0.save(peer)
+    }
+    fn undo(&self, peer: &Paired) {
+        self.0.undo(peer)
+    }
+    fn keep(&self, peer: &Paired) {
+        std::thread::sleep(Duration::from_secs(3));
+        self.0.keep(peer)
+    }
+}
+
+/// Astra, 2d.3 review: a joiner cancelled after its save (while it waits for
+/// the host to close) must still end the save - kept, as on silence - and
+/// never leave it provisional (not trusted for sync until a restart).
+#[tokio::test(flavor = "multi_thread")]
+async fn joiner_cancelled_after_its_save_does_not_stay_provisional() -> anyhow::Result<()> {
+    let b = Arc::new(Node::bind(false).await?);
+    let a = Arc::new(Node::bind(false).await?);
+    let addr = b.addr();
+    let host_store = Arc::new(SlowKeep(Store::default()));
+    let (hb, hs) = (b.clone(), host_store.clone());
+    let host = tokio::spawn(async move {
+        let conn = hb.accept().await.expect("open").accept().await?;
+        hb.pair_host(conn, "112233", "PC", || true, &*hs).await
+    });
+    let join_store = Arc::new(Store::default());
+    let (ja, js) = (a.clone(), join_store.clone());
+    let joiner = tokio::spawn(async move { ja.pair_join(addr, "112233", "Mac", &*js).await });
+    tokio::time::timeout(LIMIT, async {
+        while join_store.saved.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    // Our `saved` went out; the host is still busy keeping. Cancel the join.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    joiner.abort();
+    let _ = joiner.await;
+    assert_eq!(
+        *join_store.finals.lock().unwrap(),
+        ["PC"],
+        "a cancelled joiner must end its save, not leave it provisional"
+    );
+    assert!(join_store.undone.lock().unwrap().is_empty());
+    let _ = tokio::time::timeout(LIMIT, host).await?;
+    a.close().await;
+    b.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn no_guess_left_means_no_answer() -> anyhow::Result<()> {
     let b = Node::bind(false).await?;
