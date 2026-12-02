@@ -185,15 +185,15 @@ async fn devices() -> anyhow::Result<()> {
 /// Removes a paired device (e.g. a lost phone): it can no longer connect.
 fn forget(who: &str) -> anyhow::Result<()> {
     let dir = config::dir()?;
-    let mut list = config::Paired::load(&dir)?;
-    match list.remove(who) {
-        0 => anyhow::bail!("no paired device called {who} - see  clipd devices"),
-        n => {
-            list.save(&dir)?;
-            writeln!(std::io::stdout(), "forgot {n} device(s)")?;
-            Ok(())
-        }
+    let n = config::Paired::update(&dir, |list| {
+        let n = list.remove(who);
+        (n, n > 0)
+    })?;
+    if n == 0 {
+        anyhow::bail!("no paired device called {who} - see  clipd devices");
     }
+    writeln!(std::io::stdout(), "forgot {n} device(s)")?;
+    Ok(())
 }
 
 /// Keeps the clipboard in sync with paired devices until Ctrl+C.
