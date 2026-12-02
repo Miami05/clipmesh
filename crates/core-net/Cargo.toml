@@ -9,5 +9,7 @@ repository.workspace = true
 [dependencies]
 anyhow = "1"
 iroh = "1"
+iroh-mdns-address-lookup = "0.6"
+n0-future = "0.3"
 core-crypto = { path = "../core-crypto" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "time", "sync"] }
