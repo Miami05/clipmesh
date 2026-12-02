@@ -142,6 +142,7 @@ pub async fn run_sync_live<C: Clipboard>(
     let mut out = Outbox {
         tx: &mut tx,
         live: ctl.clone(),
+        seen_pauses: now_ctl.pauses,
     };
     // After a resume, sending waits until the clipboard could be read once, so a
     // copy made while paused is never taken for a new one.
@@ -150,6 +151,9 @@ pub async fn run_sync_live<C: Clipboard>(
     let result = loop {
         let wipe_at = secret.as_ref().map(|s| s.until);
         tokio::select! {
+            // A settings change is handled before anything else that is ready
+            // at the same time: a poll must never act on a pause it has not seen.
+            biased;
             changed = ctl.changed(), if ctl_open => {
                 if changed.is_err() {
                     ctl_open = false; // nobody can change the settings any more
@@ -175,6 +179,7 @@ pub async fn run_sync_live<C: Clipboard>(
                     resync = !reseed(&mut clip, &mut guard);
                 }
                 now_ctl = new;
+                out.seen_pauses = new.pauses;
             }
             msg = incoming.recv() => match msg {
                 Some(Ok(Some(_))) if now_ctl.paused => {
@@ -344,14 +349,23 @@ fn wipe<C: Clipboard>(
 struct Outbox<'a> {
     tx: &'a mut ClipTx,
     live: watch::Receiver<Control>,
+    /// [`Control::pauses`] as last handled by the loop.
+    seen_pauses: u64,
 }
 
 impl Outbox<'_> {
     fn passwords(&self) -> bool {
         self.live.borrow().passwords
     }
+    /// Paused right now (nothing is applied).
     fn paused(&self) -> bool {
         self.live.borrow().paused
+    }
+    /// Nothing may be sent: paused now, or paused since the loop last looked
+    /// (it must reseed first, so a copy made while paused stays here).
+    fn hold(&self) -> bool {
+        let live = self.live.borrow();
+        live.paused || live.pauses != self.seen_pauses
     }
 }
 
@@ -399,7 +413,7 @@ async fn send_now(
     guard: &mut LoopGuard,
     out: &mut Outbox<'_>,
 ) -> anyhow::Result<()> {
-    if out.paused() {
+    if out.hold() {
         return Ok(()); // paused meanwhile: not sent, and not marked seen either
     }
     guard.local_change(text);
@@ -419,7 +433,7 @@ async fn sensitive_copy(
     guard: &mut LoopGuard,
     out: &mut Outbox<'_>,
 ) -> anyhow::Result<()> {
-    if !guard.is_new(text) || out.paused() {
+    if !guard.is_new(text) || out.hold() {
         return Ok(());
     }
     if out.passwords() && out.tx.peer_accepts_passwords() {

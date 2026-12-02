@@ -394,6 +394,45 @@ async fn pause_and_resume_between_two_looks_still_counts() -> anyhow::Result<()>
     Ok(())
 }
 
+/// Same as above with a password and the loop stalled long enough for its poll
+/// timer to be due too: the poll must not win over the unseen pause and send
+/// the password copied while paused (Fable, 2d.3 review).
+#[tokio::test]
+async fn password_copied_during_unseen_pause_stays_here() -> anyhow::Result<()> {
+    let clip_a = MemClipboard::default();
+    let clip_b = MemClipboard::default();
+    let on = Control {
+        passwords: true,
+        ..Control::default()
+    };
+    let (tasks, node_a, a_ctl, b_ctl) = pair_live(clip_a.clone(), clip_b.clone(), on, on).await?;
+    // Passwords do flow between the two.
+    clip_a.set_sensitive(true);
+    clip_a.clone().set_text("warm-up")?;
+    assert!(wait_for(&mut clip_b.clone(), "warm-up").await);
+    let mut leaked = 0;
+    for round in 0..10 {
+        let pw = format!("secret-{round}");
+        a_ctl.send_modify(|c| c.set_paused(true));
+        clip_a.clone().set_text(&pw)?;
+        // The loop cannot run (single-threaded runtime), as if stuck in a send;
+        // meanwhile its 50 ms poll timer becomes due as well.
+        std::thread::sleep(Duration::from_millis(120));
+        a_ctl.send_modify(|c| c.set_paused(false));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if clip_b.clone().get_text()?.as_deref() == Some(pw.as_str()) {
+            leaked += 1;
+        }
+    }
+    assert_eq!(leaked, 0, "passwords copied while paused went out");
+    drop(b_ctl);
+    for t in tasks {
+        t.abort();
+    }
+    node_a.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn toggling_passwords_on_reaches_the_peer() -> anyhow::Result<()> {
     let clip_a = MemClipboard::default();
