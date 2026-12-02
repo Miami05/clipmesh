@@ -56,6 +56,14 @@ pub fn device_key(dir: &Path) -> anyhow::Result<SecretKey> {
             Ok(SecretKey::from_bytes(&bytes))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Two first runs at once (e.g. `clipd devices` while sync starts)
+            // must end up with ONE key: create it under the files lock, and
+            // only if nobody else did in the meantime.
+            let guard = files_lock(dir)?;
+            if path.exists() {
+                drop(guard);
+                return device_key(dir);
+            }
             let key = SecretKey::generate();
             let hex = core_crypto::pairing::to_hex(&key.to_bytes());
             write_private(&path, &hex)?;
@@ -63,6 +71,21 @@ pub fn device_key(dir: &Path) -> anyhow::Result<SecretKey> {
         }
         Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
     }
+}
+
+/// Short lock around read-change-write of the config files. Separate from the
+/// device [`lock`]: `clipd forget` must work while sync holds that one.
+fn files_lock(dir: &Path) -> anyhow::Result<fs::File> {
+    let path = dir.join("files.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("cannot lock {}", path.display()))?;
+    Ok(file)
 }
 
 /// Writes a file only the owner can read, via a temp file + rename.
@@ -133,8 +156,21 @@ impl Paired {
             .collect()
     }
 
-    pub fn save(&self, dir: &Path) -> anyhow::Result<()> {
+    fn save(&self, dir: &Path) -> anyhow::Result<()> {
         write_private(&dir.join(TRUSTED_FILE), &self.render())
+    }
+
+    /// Loads, changes and saves the list as one step, so a pairing and a
+    /// `clipd forget` at the same moment cannot undo each other (e.g. bring a
+    /// forgotten device back). Not saved if `change` returns `false`.
+    pub fn update<T>(dir: &Path, change: impl FnOnce(&mut Self) -> (T, bool)) -> anyhow::Result<T> {
+        let _guard = files_lock(dir)?;
+        let mut list = Self::load(dir)?;
+        let (out, save) = change(&mut list);
+        if save {
+            list.save(dir)?;
+        }
+        Ok(out)
     }
 
     /// Adds or renames a device.
@@ -300,6 +336,52 @@ mod tests {
         assert_eq!(p.remove("macbook"), 1);
         assert_eq!(p.remove(&id(2).to_string()), 1);
         assert_eq!(p.remove("nothing"), 0);
+    }
+
+    #[test]
+    fn concurrent_updates_are_not_lost() {
+        let d = std::env::temp_dir().join(format!("clipmesh-upd-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let threads: Vec<_> = (1..=8u8)
+            .map(|n| {
+                let d = d.clone();
+                std::thread::spawn(move || {
+                    Paired::update(&d, |l| {
+                        l.add(id(n), &format!("dev{n}"));
+                        ((), true)
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(Paired::load(&d).unwrap().devices.len(), 8);
+        let gone = Paired::update(&d, |l| (l.remove("dev3"), true)).unwrap();
+        assert_eq!(gone, 1);
+        assert!(!Paired::load(&d).unwrap().contains(&id(3)));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn concurrent_first_runs_share_one_key() {
+        let d = std::env::temp_dir().join(format!("clipmesh-key2-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let d = d.clone();
+                std::thread::spawn(move || device_key(&d).unwrap().public())
+            })
+            .collect();
+        let keys: std::collections::HashSet<_> =
+            threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(keys.len(), 1, "every first run must get the same key");
+        assert_eq!(
+            device_key(&d).unwrap().public(),
+            *keys.iter().next().unwrap()
+        );
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

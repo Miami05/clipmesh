@@ -46,7 +46,7 @@ async fn main() -> ExitCode {
         },
         ["sync"] => sync(false).await,
         ["sync", "--with-passwords"] => sync(true).await,
-        ["devices"] => devices(),
+        ["devices"] => devices().await,
         ["forget", who] => forget(who),
         _ => {
             eprintln!("{USAGE}");
@@ -143,15 +143,41 @@ async fn check_clipboard() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Lists the paired devices.
-fn devices() -> anyhow::Result<()> {
-    let list = config::Paired::load(&config::dir()?)?;
+/// Lists the paired devices and the clipmesh devices on this network. Looks for
+/// a few seconds without announcing itself, so it also works while sync runs.
+async fn devices() -> anyhow::Result<()> {
+    let dir = config::dir()?;
+    let list = config::Paired::load(&dir)?;
+    // Sync on this same computer announces this device: not a neighbour.
+    let me = config::device_key(&dir)?.public();
+    eprintln!("looking for devices on this network (3 s)...");
+    let node = Node::bind(false).await?;
+    let seen = match node.nearby(false) {
+        Ok(nearby) => {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let mut seen = nearby.watch().borrow().clone();
+            seen.remove(&me);
+            drop(nearby);
+            seen
+        }
+        Err(e) => {
+            eprintln!("{e:#}");
+            Default::default()
+        }
+    };
+    node.close().await;
     let mut out = std::io::stdout().lock();
     if list.devices.is_empty() {
         writeln!(out, "no paired devices - run  clipd pair")?;
     }
-    for d in &list.devices {
-        writeln!(out, "{}  {}", printable(&d.name), d.id)?;
+    for d in engine::device_states(&list, None, &seen) {
+        let state = match d.state {
+            engine::DeviceState::Connected => "connected",
+            engine::DeviceState::Nearby => "nearby",
+            engine::DeviceState::NotNearby => "not nearby",
+            engine::DeviceState::NearbyUnpaired => "nearby, not paired",
+        };
+        writeln!(out, "{:<24} {:<20} {}", printable(&d.name), state, d.id)?;
     }
     Ok(())
 }
@@ -159,15 +185,15 @@ fn devices() -> anyhow::Result<()> {
 /// Removes a paired device (e.g. a lost phone): it can no longer connect.
 fn forget(who: &str) -> anyhow::Result<()> {
     let dir = config::dir()?;
-    let mut list = config::Paired::load(&dir)?;
-    match list.remove(who) {
-        0 => anyhow::bail!("no paired device called {who} - see  clipd devices"),
-        n => {
-            list.save(&dir)?;
-            writeln!(std::io::stdout(), "forgot {n} device(s)")?;
-            Ok(())
-        }
+    let n = config::Paired::update(&dir, |list| {
+        let n = list.remove(who);
+        (n, n > 0)
+    })?;
+    if n == 0 {
+        anyhow::bail!("no paired device called {who} - see  clipd devices");
     }
+    writeln!(std::io::stdout(), "forgot {n} device(s)")?;
+    Ok(())
 }
 
 /// Keeps the clipboard in sync with paired devices until Ctrl+C.
@@ -191,9 +217,39 @@ async fn sync(passwords: bool) -> anyhow::Result<()> {
         paused: false,
         passwords,
     });
-    let (status, _status_rx) = tokio::sync::watch::channel(engine::Status::default());
-    engine::run(&dir, ctl, status, async {
+    let (status, status_rx) = tokio::sync::watch::channel(engine::Status::default());
+    let report = tokio::spawn(report_devices(status_rx));
+    let result = engine::run(&dir, ctl, status, async {
         let _ = tokio::signal::ctrl_c().await;
     })
-    .await
+    .await;
+    report.abort();
+    result
+}
+
+/// Prints the device list whenever someone appears, leaves, connects or
+/// disconnects.
+async fn report_devices(mut status: tokio::sync::watch::Receiver<engine::Status>) {
+    let mut last = String::new();
+    while status.changed().await.is_ok() {
+        let line = status
+            .borrow_and_update()
+            .devices
+            .iter()
+            .map(|d| {
+                let state = match d.state {
+                    engine::DeviceState::Connected => "connected",
+                    engine::DeviceState::Nearby => "nearby",
+                    engine::DeviceState::NotNearby => "not nearby",
+                    engine::DeviceState::NearbyUnpaired => "nearby, not paired",
+                };
+                format!("{} ({state})", printable(&d.name))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if line != last && !line.is_empty() {
+            eprintln!("devices: {line}");
+            last = line;
+        }
+    }
 }
