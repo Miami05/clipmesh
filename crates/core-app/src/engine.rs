@@ -1027,8 +1027,10 @@ async fn serve<C: EngineClipboard>(
         let ctl = shared.ctl.subscribe();
         let result = tokio::select! {
             r = run_sync_events(&mut *clip, tx, rx, opts, ctl, Some(events_tx)) => r,
-            _ = forgotten(dir, peer_id) => {
-                eprintln!("{peer} was removed from the paired devices - stopped syncing with it");
+            _ = untrusted(dir, peer_id) => {
+                eprintln!(
+                    "{peer} is no longer trusted (forgotten, or a pairing of it is in flight) -                      stopped syncing with it"
+                );
                 Ok(())
             }
             // "Connected" only once the other side really syncs with us: a
@@ -1041,7 +1043,7 @@ async fn serve<C: EngineClipboard>(
             // their dial fails instead of waiting in a queue.
             _ = turn_away_others(&mut incoming) => Ok(()),
         };
-        // The forgotten branch drops the session before it can clean up.
+        // The untrusted branch drops the session before it can clean up.
         clip.wipe_secret();
         status.send_modify(clear_connected);
         if link.was_refused() {
@@ -1125,11 +1127,14 @@ async fn turn_away_others(incoming: &mut mpsc::Receiver<Accepted>) {
     std::future::pending().await
 }
 
-/// Resolves once `id` is no longer in the paired list (checked every second).
-async fn forgotten(dir: &Path, id: EndpointId) {
+/// Resolves once `id` is no longer trusted for sync (checked every second):
+/// forgotten, or a pairing of it is in flight (a pending line, also one left
+/// by a rollback that could not be written). Same check as for a new
+/// connection ([`config::Paired::trusts`]).
+async fn untrusted(dir: &Path, id: EndpointId) {
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        if config::Paired::load(dir).is_ok_and(|p| !p.contains(&id)) {
+        if config::Paired::load(dir).is_ok_and(|p| !p.trusts(&id)) {
             return;
         }
     }
