@@ -105,6 +105,8 @@ impl AppState {
 
     /// Options for the next start of the engine: Pause and the user's live
     /// passwords choice hold from its first moment (sleep/wake, the retry).
+    /// Read inside the start's transition, so no setting change can fall
+    /// between this snapshot and the new engine (see [`Self::toggle_pause`]).
     fn start_options(&self, base: Options) -> Options {
         Options {
             paused: *lock(&self.paused),
@@ -115,9 +117,9 @@ impl AppState {
 
     /// Starts the engine (unless halted or running), with [`Self::start_options`].
     fn start(&self, base: Options) -> (Started<anyhow::Error>, Option<watch::Receiver<Status>>) {
-        let opts = self.start_options(base);
         let mut status_rx = None;
         let started = self.life.start(|| {
+            let opts = self.start_options(base);
             let (handle, rx) = engine::start(self.dir.clone(), opts)?;
             status_rx = Some(rx);
             anyhow::Ok(handle)
@@ -125,13 +127,37 @@ impl AppState {
         (started, status_rx)
     }
 
+    /// Switches Pause. Applied to the running engine and remembered for the
+    /// next start as one step, with no engine start or stop in between
+    /// (Astra, review of 1b1eaf8: sleep/wake could otherwise replace the
+    /// engine between the two, and the new engine would run unpaused). With
+    /// no engine (asleep), only remembered: waking starts with it.
+    fn toggle_pause(&self) {
+        self.life.with_engine(|h| {
+            let mut paused = lock(&self.paused);
+            let on = !*paused;
+            if let Some(h) = h {
+                h.pause(on);
+            }
+            *paused = on;
+        });
+    }
+
     /// Changes "Also sync passwords" now (no question asked), remembers the
-    /// outcome for restarts and for the notices.
+    /// outcome for restarts and for the notices. Like [`Self::toggle_pause`],
+    /// one step with no engine start or stop in between. With no engine, an
+    /// "off" is remembered (the next start begins with it off); an "on"
+    /// needs the engine to save it and does nothing.
     fn set_passwords_now(&self, on: bool) {
-        let Ok(h) = self.handle() else { return };
-        let r = h.set_passwords(on);
-        *lock(&self.passwords) = Some(h.status().passwords);
-        self.saved(r);
+        self.life.with_engine(|h| match h {
+            Some(h) => {
+                let r = h.set_passwords(on);
+                *lock(&self.passwords) = Some(h.status().passwords);
+                self.saved(r);
+            }
+            None if !on => *lock(&self.passwords) = Some(false),
+            None => {}
+        });
     }
 
     /// What the tray and the window show, built from the latest state of
@@ -438,13 +464,7 @@ fn build_menu(
 fn on_menu(app: &AppHandle, id: &str) {
     let state = app.state::<AppState>();
     match id {
-        "pause" => {
-            if let Ok(h) = state.handle() {
-                let on = !h.status().paused;
-                *lock(&state.paused) = on;
-                h.pause(on);
-            }
-        }
+        "pause" => state.toggle_pause(),
         "passwords" => {
             if let Ok(h) = state.handle() {
                 request_passwords(app, !h.status().passwords);
@@ -698,6 +718,52 @@ mod tests {
         let s = state.status();
         assert!(!s.passwords, "the user's off holds across the restart");
         assert!(s.paused, "paused from the first moment");
+        state
+            .life
+            .stop(true, |h| h.shutdown(Duration::from_secs(10)).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Astra, review of 1b1eaf8: Pause and "passwords off" are applied and
+    /// remembered as one step, also while the engine is stopped (asleep) or
+    /// being stopped, so the next engine always starts with the user's last
+    /// choice.
+    #[test]
+    fn settings_changed_around_a_restart_hold_in_the_new_engine() {
+        let dir = std::env::temp_dir().join(format!("clipmesh-tray-life-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        config::Settings { passwords: true }.save(&dir).unwrap();
+        let state = std::sync::Arc::new(AppState::new(dir.clone()));
+        assert!(matches!(state.start(test_options()).0, Started::Yes));
+        state.toggle_pause();
+        assert!(state.status().paused, "applied to the running engine");
+        // Sleep is stopping the engine (slowly) when the user unpauses and
+        // turns passwords off: both wait for the stop, then are remembered.
+        let (begun_tx, begun_rx) = std::sync::mpsc::channel();
+        let sleeper = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                state.life.stop(true, |h| {
+                    begun_tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(300));
+                    h.shutdown(Duration::from_secs(10)).unwrap();
+                })
+            })
+        };
+        begun_rx.recv().unwrap();
+        state.toggle_pause();
+        state.set_passwords_now(false);
+        sleeper.join().unwrap();
+        assert!(!*lock(&state.paused));
+        assert_eq!(*lock(&state.passwords), Some(false));
+        // Asleep: pause again; wake starts with both choices.
+        state.toggle_pause();
+        state.life.resume();
+        assert!(matches!(state.start(test_options()).0, Started::Yes));
+        let s = state.status();
+        assert!(s.paused, "the pause made while asleep holds");
+        assert!(!s.passwords, "the off made during the stop holds");
         state
             .life
             .stop(true, |h| h.shutdown(Duration::from_secs(10)).unwrap());

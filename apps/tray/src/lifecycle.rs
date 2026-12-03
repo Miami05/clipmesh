@@ -87,6 +87,17 @@ impl<H: Clone> Lifecycle<H> {
         }
     }
 
+    /// Runs `f` with the running engine (or `None`) while no start or stop
+    /// can happen: a setting change applied to the engine and remembered for
+    /// the next start in `f` is therefore never lost between an engine that
+    /// is being replaced and its successor. `f` must not start, stop or call
+    /// back into this lifecycle (the lock is not re-entrant).
+    pub fn with_engine<R>(&self, f: impl FnOnce(Option<&H>) -> R) -> R {
+        let _t = lock(&self.transition);
+        let engine = lock(&self.state).engine.clone();
+        f(engine.as_ref())
+    }
+
     /// Ends a halt (wake from sleep); the caller starts the engine next.
     pub fn resume(&self) {
         let _t = lock(&self.transition);
@@ -146,5 +157,56 @@ mod tests {
             life.start(|| Err::<u32, _>("busy")),
             Started::Failed("busy")
         );
+    }
+
+    /// Astra, review of 1b1eaf8: a setting change must not run while the
+    /// engine is being replaced (it would reach the old engine, and the new
+    /// one would start from a choice recorded too late). `with_engine` waits
+    /// for a stop or start under way and then sees the engine as it is after.
+    #[test]
+    fn a_setting_change_waits_for_a_transition() {
+        let life = Arc::new(Lifecycle::<u32>::new());
+        assert_eq!(life.start(|| Ok::<_, ()>(1)), Started::Yes);
+        for (stop, want) in [(true, None), (false, Some(2))] {
+            let (begun_tx, begun_rx) = std::sync::mpsc::channel();
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let mover = {
+                let life = life.clone();
+                std::thread::spawn(move || {
+                    if stop {
+                        life.stop(false, |_| {
+                            begun_tx.send(()).unwrap();
+                            go_rx.recv().unwrap();
+                        });
+                    } else {
+                        life.start(|| {
+                            begun_tx.send(()).unwrap();
+                            go_rx.recv().unwrap();
+                            Ok::<_, ()>(2)
+                        });
+                    }
+                })
+            };
+            begun_rx.recv().unwrap();
+            let done = Arc::new(AtomicUsize::new(0));
+            let changer = {
+                let (life, done) = (life.clone(), done.clone());
+                std::thread::spawn(move || {
+                    life.with_engine(|h| {
+                        done.store(1, Ordering::SeqCst);
+                        h.copied()
+                    })
+                })
+            };
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(
+                done.load(Ordering::SeqCst),
+                0,
+                "the change must wait for the transition"
+            );
+            go_tx.send(()).unwrap();
+            mover.join().unwrap();
+            assert_eq!(changer.join().unwrap(), want, "sees the engine after it");
+        }
     }
 }
