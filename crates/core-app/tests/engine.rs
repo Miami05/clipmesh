@@ -743,3 +743,28 @@ async fn a_device_forgotten_by_its_peer_is_told_to_pair_again() -> anyhow::Resul
     stop(&[&a, &b]);
     Ok(())
 }
+
+/// Astra, review of 1b1eaf8: a live session must end as soon as its peer is
+/// no longer trusted, which includes a pairing of it in flight (a pending
+/// line, e.g. one a failed rollback left behind), not only a forget.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ends_when_its_peer_gets_a_pending_line() -> anyhow::Result<()> {
+    let mut a = dev("pend-a")?;
+    let mut b = dev("pend-b")?;
+    pair(&a, &b).await?;
+    assert!(connected(&mut a, &mut b).await);
+    let bid = b.id;
+    config::Paired::update(&a.dir, |l| {
+        l.set_pending(bid, "pend-b again", 1);
+        ((), true)
+    })?;
+    assert!(
+        wait_status(&mut a, 10, |s| s.connected.is_none()).await,
+        "A must stop syncing with a device it no longer trusts"
+    );
+    b.clip.copy("after-pending");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_ne!(a.clip.text().as_deref(), Some("after-pending"));
+    stop(&[&a, &b]);
+    Ok(())
+}
