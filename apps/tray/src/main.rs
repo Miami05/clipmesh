@@ -137,9 +137,12 @@ impl AppState {
     /// What the tray and the window show, built from the latest state of
     /// everything (engine status, start error, notices) at this moment.
     fn view(&self) -> (Status, StatusDto) {
+        // Numbered before reading: a view that read later never gets the
+        // lower number.
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let s = self.status();
         let mut dto = StatusDto::new(&s, self.start_error().as_deref(), self.notices(&s));
-        dto.seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        dto.seq = seq;
         (s, dto)
     }
 
