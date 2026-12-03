@@ -136,23 +136,47 @@ $("passwords").addEventListener("change", async (e) => {
 
 // ---- show a code ----
 
+// Numbers the "Show a code" requests; a Cancel counts too. Only the reply to
+// the newest request may show its code: replies can arrive out of order, and
+// a code from an older request was replaced or cancelled (Sol, review of
+// 1b1eaf8). One request at a time: the button is off while one is under way.
+let codeRequest = 0;
+// The newest request that asked the engine for a code (not counting cancels).
+let lastShow = 0;
+
 $("show-code").addEventListener("click", async () => {
+  const button = $("show-code");
+  if (button.disabled) return;
+  button.disabled = true;
+  const mine = ++codeRequest;
+  lastShow = mine;
   say("");
   try {
     const c = await invoke("show_code");
+    if (mine !== codeRequest) {
+      // Cancelled while it was on its way. If no newer code was asked for
+      // since (that one replaces this one in the engine), make sure this
+      // code does not stay valid with nothing on screen.
+      if (mine === lastShow) invoke("cancel_pairing").catch(() => {});
+      return;
+    }
     $("pin").textContent = `${c.pin.slice(0, 3)} ${c.pin.slice(3)}`;
     $("conn-code").textContent = c.code;
     $("code-box").hidden = false;
     say("Waiting for the other device (up to 5 minutes)...");
   } catch (e) {
-    say(String(e), true);
+    if (mine === codeRequest) say(String(e), true);
+  } finally {
+    if (mine === codeRequest) button.disabled = false;
   }
 });
 
 $("cancel").addEventListener("click", async () => {
-  await invoke("cancel_pairing");
+  codeRequest++;
   $("code-box").hidden = true;
+  $("show-code").disabled = false;
   say("");
+  await invoke("cancel_pairing");
 });
 
 // ---- enter a code (6 boxes) ----
