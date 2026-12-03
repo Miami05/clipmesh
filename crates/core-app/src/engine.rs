@@ -784,7 +784,12 @@ fn finish_pairing(shared: &Shared, r: &anyhow::Result<Paired>) {
             shared.paired_rev.send_modify(|n| *n += 1);
             PairingState::Paired(peer.name.clone())
         }
-        Err(e) => PairingState::Failed(format!("{e:#}")),
+        Err(e) => {
+            // A failed pairing may have taken back a pending line: dial again,
+            // since a session it ended is not restarted otherwise.
+            shared.paired_rev.send_modify(|n| *n += 1);
+            PairingState::Failed(format!("{e:#}"))
+        }
     };
     shared.status.send_modify(|s| s.pairing = state);
 }
@@ -1029,7 +1034,7 @@ async fn serve<C: EngineClipboard>(
             r = run_sync_events(&mut *clip, tx, rx, opts, ctl, Some(events_tx)) => r,
             _ = untrusted(dir, peer_id) => {
                 eprintln!(
-                    "{peer} is no longer trusted (forgotten, or a pairing of it is in flight) -                      stopped syncing with it"
+                    "{peer} is no longer trusted (forgotten, or a pairing of it is in flight) - stopped syncing with it"
                 );
                 Ok(())
             }

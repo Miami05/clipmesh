@@ -288,15 +288,16 @@ fn notify_held_back(app: &AppHandle, device: Option<&str>) {
 /// set by itself goes back when the answer is no.
 fn request_passwords(app: &AppHandle, on: bool) {
     let state = app.state::<AppState>();
-    if state.handle().is_err() {
-        refresh(app); // not running (e.g. "already running"): nothing to change
-        return;
-    }
     if !on {
         // Off applies at once even if it cannot be saved; then the menu and
-        // the window say so.
+        // the window say so. With no engine (stopping for sleep) it is
+        // remembered and applied at the next start: off fails closed.
         state.set_passwords_now(false);
         refresh(app);
+        return;
+    }
+    if state.handle().is_err() {
+        refresh(app); // not running (e.g. "already running"): nothing to change
         return;
     }
     // Until confirmed, the menu and the window keep showing "off".
@@ -466,9 +467,13 @@ fn on_menu(app: &AppHandle, id: &str) {
     match id {
         "pause" => state.toggle_pause(),
         "passwords" => {
-            if let Ok(h) = state.handle() {
-                request_passwords(app, !h.status().passwords);
-            }
+            // No engine (stopping for sleep): the item was enabled, so it was
+            // a click on a ticked or unticked item; only "off" can apply then.
+            let on = state
+                .handle()
+                .map(|h| !h.status().passwords)
+                .unwrap_or(false);
+            request_passwords(app, on);
         }
         "autostart" => {
             let auto = app.autolaunch();
