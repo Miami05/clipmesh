@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use core_net::{Node, PairStore, Paired};
+use core_net::{Node, PairStore, Paired, Receipt};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -16,17 +16,17 @@ struct Store {
 }
 
 impl PairStore for Store {
-    fn save(&self, peer: &Paired) -> anyhow::Result<()> {
+    fn save(&self, peer: &Paired) -> anyhow::Result<Receipt> {
         if self.fail {
             anyhow::bail!("disk full");
         }
         self.saved.lock().unwrap().push(peer.name.clone());
-        Ok(())
+        Ok(0)
     }
-    fn undo(&self, peer: &Paired) {
+    fn undo(&self, peer: &Paired, _: Receipt) {
         self.undone.lock().unwrap().push(peer.name.clone());
     }
-    fn keep(&self, peer: &Paired) {
+    fn keep(&self, peer: &Paired, _: Receipt) {
         self.finals.lock().unwrap().push(peer.name.clone());
     }
 }
@@ -170,15 +170,15 @@ async fn host_that_cannot_store_means_the_joiner_stores_nothing() -> anyhow::Res
 struct SlowStore(Store);
 
 impl PairStore for SlowStore {
-    fn save(&self, peer: &Paired) -> anyhow::Result<()> {
+    fn save(&self, peer: &Paired) -> anyhow::Result<Receipt> {
         std::thread::sleep(Duration::from_secs(2));
         self.0.save(peer)
     }
-    fn undo(&self, peer: &Paired) {
-        self.0.undo(peer)
+    fn undo(&self, peer: &Paired, r: Receipt) {
+        self.0.undo(peer, r)
     }
-    fn keep(&self, peer: &Paired) {
-        self.0.keep(peer)
+    fn keep(&self, peer: &Paired, r: Receipt) {
+        self.0.keep(peer, r)
     }
 }
 
@@ -234,15 +234,15 @@ async fn host_cancelled_before_the_joiner_confirmed_keeps_nothing() -> anyhow::R
 struct SlowKeep(Store);
 
 impl PairStore for SlowKeep {
-    fn save(&self, peer: &Paired) -> anyhow::Result<()> {
+    fn save(&self, peer: &Paired) -> anyhow::Result<Receipt> {
         self.0.save(peer)
     }
-    fn undo(&self, peer: &Paired) {
-        self.0.undo(peer)
+    fn undo(&self, peer: &Paired, r: Receipt) {
+        self.0.undo(peer, r)
     }
-    fn keep(&self, peer: &Paired) {
+    fn keep(&self, peer: &Paired, r: Receipt) {
         std::thread::sleep(Duration::from_secs(3));
-        self.0.keep(peer)
+        self.0.keep(peer, r)
     }
 }
 

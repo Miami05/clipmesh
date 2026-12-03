@@ -66,17 +66,22 @@ pub struct Paired {
 /// Where a pairing is stored. Called at most once per attempt, at the step the
 /// protocol allows it (see the module docs).
 pub trait PairStore {
-    /// Stores `peer` as paired.
-    fn save(&self, peer: &Paired) -> anyhow::Result<()>;
-    /// Takes back a [`PairStore::save`]: the other device did not confirm that
-    /// it stored us too. Must restore what was there before (a device that was
-    /// already paired stays paired).
-    fn undo(&self, peer: &Paired);
-    /// The pairing of a [`PairStore::save`] is final: the other device
+    /// Stores `peer` as paired. The receipt names this save for its
+    /// [`PairStore::keep`] or [`PairStore::undo`], so a store can tell saves
+    /// of the same device apart (e.g. across a forget in between).
+    fn save(&self, peer: &Paired) -> anyhow::Result<Receipt>;
+    /// Takes back the save with `receipt`: the other device did not confirm
+    /// that it stored us too. Must restore what was there before (a device
+    /// that was already paired stays paired).
+    fn undo(&self, peer: &Paired, receipt: Receipt);
+    /// The pairing of the save with `receipt` is final: the other device
     /// confirmed it stored us too. Until then (or an [`PairStore::undo`]) the
     /// entry must not be trusted for anything else, e.g. clipboard sync.
-    fn keep(&self, _peer: &Paired) {}
+    fn keep(&self, _peer: &Paired, _receipt: Receipt) {}
 }
+
+/// Names one [`PairStore::save`] (its meaning is up to the store).
+pub type Receipt = u64;
 
 impl Node {
     /// Pairs with the device at `addr`, which must be showing `pin` (bounded).
@@ -183,16 +188,19 @@ async fn join_exchange(
     if read(recv).await? != SAVED {
         bail!("the other device could not save the pairing - try again");
     }
-    if let Err(e) = store.save(&paired) {
-        let _ = write(send, FAILED).await;
-        return Err(e.context("could not save the pairing"));
-    }
+    let receipt = match store.save(&paired) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = write(send, FAILED).await;
+            return Err(e.context("could not save the pairing"));
+        }
+    };
     // From here every way out (also this future being dropped: cancelled,
     // replaced by a new pairing) either keeps or takes back the save, so it
     // never stays provisional.
     let mut guard = JoinGuard {
         store,
-        paired: Some(paired),
+        paired: Some((paired, receipt)),
         sent: false,
     };
     if let Err(e) = write(send, SAVED).await {
@@ -222,20 +230,20 @@ async fn join_exchange(
 /// kept (as on silence from H) if dropped after it.
 struct JoinGuard<'a, S: PairStore> {
     store: &'a S,
-    paired: Option<Paired>,
+    paired: Option<(Paired, Receipt)>,
     sent: bool,
 }
 
 impl<S: PairStore> JoinGuard<'_, S> {
     fn keep(&mut self) -> Paired {
-        let p = self.paired.take().expect("ended once");
-        self.store.keep(&p);
+        let (p, r) = self.paired.take().expect("ended once");
+        self.store.keep(&p, r);
         p
     }
 
     fn undo(&mut self) {
-        if let Some(p) = self.paired.take() {
-            self.store.undo(&p);
+        if let Some((p, r)) = self.paired.take() {
+            self.store.undo(&p, r);
         }
     }
 }
@@ -288,15 +296,18 @@ async fn host_exchange(
         id: peer,
         name: clean_name(&read(recv).await?),
     };
-    if let Err(e) = store.save(&paired) {
-        let _ = write(send, FAILED).await;
-        return Err(e.context("could not save the pairing"));
-    }
+    let receipt = match store.save(&paired) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = write(send, FAILED).await;
+            return Err(e.context("could not save the pairing"));
+        }
+    };
     // From here on, every way out except J's "saved" takes the entry back:
     // an error, the timeout, or the attempt being cancelled (dropped).
     let mut guard = Undo {
         store,
-        paired: Some(paired),
+        paired: Some((paired, receipt)),
     };
     write(send, SAVED).await?;
     match read(recv).await {
@@ -308,21 +319,21 @@ async fn host_exchange(
 /// Takes back a host-side save unless [`Undo::keep`] is called.
 struct Undo<'a, S: PairStore> {
     store: &'a S,
-    paired: Option<Paired>,
+    paired: Option<(Paired, Receipt)>,
 }
 
 impl<S: PairStore> Undo<'_, S> {
     fn keep(&mut self) -> Paired {
-        let p = self.paired.take().expect("kept once");
-        self.store.keep(&p);
+        let (p, r) = self.paired.take().expect("kept once");
+        self.store.keep(&p, r);
         p
     }
 }
 
 impl<S: PairStore> Drop for Undo<'_, S> {
     fn drop(&mut self) {
-        if let Some(p) = self.paired.take() {
-            self.store.undo(&p);
+        if let Some((p, r)) = self.paired.take() {
+            self.store.undo(&p, r);
         }
     }
 }

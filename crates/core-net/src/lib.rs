@@ -12,7 +12,7 @@ pub use clipchan::{
 
 pub use nearby::Nearby;
 pub use node::{ALPN, Accepted, LineReceiver, LineSender, Node, Pending};
-pub use pairchan::{PAIR_ALPN, PairStore, Paired};
+pub use pairchan::{PAIR_ALPN, PairStore, Paired, Receipt};
 
 /// Name of this crate.
 pub const CRATE_NAME: &str = "core-net";

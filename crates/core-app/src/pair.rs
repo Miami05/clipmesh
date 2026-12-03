@@ -9,12 +9,12 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
-use core_net::{Accepted, Node, PairStore, Paired};
+use core_net::{Accepted, Node, PairStore, Paired, Receipt};
 use iroh::{EndpointAddr, EndpointId};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -62,35 +62,56 @@ pub enum JoinTarget {
 /// never trusted for sync until [`PairStore::keep`] turns it into a confirmed
 /// entry. A confirmed entry from before (re-pairing a known device) is left
 /// as it is meanwhile, so taking the save back restores it simply by dropping
-/// the pending line. A device that is forgotten meanwhile stays forgotten (a
-/// forget also drops its pending line, and keep promotes only a pending line
-/// that is still there). If a write fails, the pending line stays: the device
+/// the pending line. If a write fails, the pending line stays: the device
 /// stays untrusted (fail closed) until the engine's next start drops it.
 ///
+/// Every pending line carries a generation (see [`config::Paired`]): a save
+/// joins the generation on the line, or starts a new one if there is no line,
+/// and its receipt is that generation. A forget drops the line, so the saves
+/// from before it and those after it are in different generations. A keep or
+/// undo acts on the file only if its generation is still the one on the line:
+/// an attempt that saved before a forget can neither promote nor drop the
+/// line of an attempt that saved after it, and the forgotten device stays
+/// forgotten (also when the forget came from `clipd forget` in another
+/// process).
+///
 /// One store serves the whole engine: every shown code and every join. Per
-/// device it counts the saves that are neither kept nor taken back, and the
-/// pending line goes only when the last one ends. So a late rollback of an old,
-/// cancelled attempt can never undo a newer attempt of the same device.
+/// device and generation it counts the saves that are neither kept nor taken
+/// back, and the pending line goes only when the last one ends. So a late
+/// rollback of an old, cancelled attempt can never undo a newer attempt of the
+/// same device.
 pub(crate) struct FileStore {
     dir: PathBuf,
-    /// Per device: saves neither kept nor taken back yet.
-    open: Mutex<HashMap<EndpointId, usize>>,
+    /// Per device and generation: saves neither kept nor taken back yet.
+    open: Mutex<HashMap<(EndpointId, u64), usize>>,
+    /// The next new generation. Starts from the clock, so it does not repeat
+    /// a generation left on disk by an earlier run.
+    next: AtomicU64,
 }
 
 impl FileStore {
     pub(crate) fn new(dir: &Path) -> Self {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
         Self {
             dir: dir.to_path_buf(),
             open: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(seed),
         }
     }
 
-    /// Ends one open save of `peer`; true if another one is still open.
-    fn close_one(open: &mut HashMap<EndpointId, usize>, id: &EndpointId) -> Option<bool> {
-        let n = open.get_mut(id)?;
+    /// Ends one open save; true if another one of the same device and
+    /// generation is still open.
+    fn close_one(
+        open: &mut HashMap<(EndpointId, u64), usize>,
+        key: (EndpointId, u64),
+    ) -> Option<bool> {
+        let n = open.get_mut(&key)?;
         *n -= 1;
         if *n == 0 {
-            open.remove(id);
+            open.remove(&key);
             Some(false)
         } else {
             Some(true)
@@ -110,21 +131,23 @@ impl FileStore {
 }
 
 impl PairStore for FileStore {
-    fn save(&self, peer: &Paired) -> anyhow::Result<()> {
+    fn save(&self, peer: &Paired) -> anyhow::Result<Receipt> {
         let mut open = self.lock();
-        config::Paired::update(&self.dir, |list| {
-            list.set_pending(peer.id, &peer.name);
-            ((), true)
+        let fresh = self.next.fetch_add(1, Ordering::SeqCst);
+        let generation = config::Paired::update(&self.dir, |list| {
+            (list.set_pending(peer.id, &peer.name, fresh), true)
         })?;
-        *open.entry(peer.id).or_insert(0) += 1;
-        Ok(())
+        *open.entry((peer.id, generation)).or_insert(0) += 1;
+        Ok(generation)
     }
 
-    fn keep(&self, peer: &Paired) {
+    fn keep(&self, peer: &Paired, generation: Receipt) {
         let mut open = self.lock();
-        let still_open = Self::close_one(&mut open, &peer.id).unwrap_or(false);
+        let Some(still_open) = Self::close_one(&mut open, (peer.id, generation)) else {
+            return; // no open save with this receipt
+        };
         let kept = config::Paired::update(&self.dir, |list| {
-            let changed = list.confirm(peer.id, &peer.name, still_open);
+            let changed = list.confirm(peer.id, &peer.name, generation, still_open);
             ((), changed)
         });
         if let Err(e) = kept {
@@ -133,15 +156,15 @@ impl PairStore for FileStore {
         }
     }
 
-    fn undo(&self, peer: &Paired) {
+    fn undo(&self, peer: &Paired, generation: Receipt) {
         let mut open = self.lock();
-        match Self::close_one(&mut open, &peer.id) {
-            None => return,       // no open save
+        match Self::close_one(&mut open, (peer.id, generation)) {
+            None => return,       // no open save with this receipt
             Some(true) => return, // another attempt's save still stands
             Some(false) => {}
         }
         let undone = config::Paired::update(&self.dir, |list| {
-            let changed = list.drop_pending(&peer.id);
+            let changed = list.drop_pending(&peer.id, generation);
             ((), changed)
         });
         if let Err(e) = undone {
@@ -152,7 +175,7 @@ impl PairStore for FileStore {
 }
 
 impl FileStore {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<EndpointId, usize>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(EndpointId, u64), usize>> {
         self.open.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
@@ -417,24 +440,24 @@ mod tests {
         .unwrap();
         let s = FileStore::new(&dir);
         let repair = peer(1, "New Mac");
-        s.save(&repair).unwrap();
+        let r = s.save(&repair).unwrap();
         assert!(
             !list(&dir).trusts(&id(1)),
             "a re-pair in flight is not trusted"
         );
-        s.undo(&repair);
+        s.undo(&repair, r);
         let l = list(&dir);
         assert!(l.trusts(&id(1)), "an earlier pairing must survive");
         assert_eq!(l.name(&id(1)), "Old Mac");
         // Kept: the new name.
-        s.save(&repair).unwrap();
-        s.keep(&repair);
+        let r = s.save(&repair).unwrap();
+        s.keep(&repair, r);
         assert!(list(&dir).trusts(&id(1)));
         assert_eq!(list(&dir).name(&id(1)), "New Mac");
         // A new device: undo removes it.
         let fresh = peer(2, "Phone");
-        s.save(&fresh).unwrap();
-        s.undo(&fresh);
+        let r = s.save(&fresh).unwrap();
+        s.undo(&fresh, r);
         let l = list(&dir);
         assert!(!l.contains(&id(2)) && !l.is_pending(&id(2)));
         let _ = std::fs::remove_dir_all(&dir);
@@ -448,26 +471,26 @@ mod tests {
         let dir = scratch("undo2");
         let s = FileStore::new(&dir);
         let joiner = peer(3, "Joiner");
-        s.save(&joiner).unwrap(); // attempt 1, before = not paired
-        s.save(&joiner).unwrap(); // attempt 2
-        s.keep(&joiner); // attempt 2 kept
+        let a1 = s.save(&joiner).unwrap(); // attempt 1, before = not paired
+        let a2 = s.save(&joiner).unwrap(); // attempt 2
+        s.keep(&joiner, a2); // attempt 2 kept
         assert!(!list(&dir).trusts(&id(3)), "attempt 1 is still open");
-        s.undo(&joiner); // attempt 1 is cancelled
+        s.undo(&joiner, a1); // attempt 1 is cancelled
         assert!(
             list(&dir).trusts(&id(3)),
             "the kept attempt's entry must stay, trusted now"
         );
         // Both taken back: back to not paired.
         let other = peer(4, "Other");
-        s.save(&other).unwrap();
-        s.save(&other).unwrap();
-        s.undo(&other);
+        let o1 = s.save(&other).unwrap();
+        let o2 = s.save(&other).unwrap();
+        s.undo(&other, o1);
         assert!(list(&dir).is_pending(&id(4)));
-        s.undo(&other);
+        s.undo(&other, o2);
         let l = list(&dir);
         assert!(!l.contains(&id(4)) && !l.is_pending(&id(4)));
         // An undo without a save does nothing.
-        s.undo(&other);
+        s.undo(&other, o2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -483,21 +506,21 @@ mod tests {
         let new = peer(9, "Mac");
         // Old attempt saved; the new one saves and is kept; then the old
         // attempt's rollback runs.
-        s.save(&old).unwrap();
-        s.save(&new).unwrap();
-        s.keep(&new);
-        s.undo(&old);
+        let o = s.save(&old).unwrap();
+        let n = s.save(&new).unwrap();
+        s.keep(&new, n);
+        s.undo(&old, o);
         assert!(list(&dir).trusts(&id(9)), "kept, then late undo");
         config::Paired::update(&dir, |l| ((), l.remove("Mac") > 0)).unwrap();
         // The old rollback runs before the new attempt is kept.
-        s.save(&old).unwrap();
-        s.save(&new).unwrap();
-        s.undo(&old);
+        let o = s.save(&old).unwrap();
+        let n = s.save(&new).unwrap();
+        s.undo(&old, o);
         assert!(
             list(&dir).is_pending(&id(9)),
             "the new attempt still holds it"
         );
-        s.keep(&new);
+        s.keep(&new, n);
         assert!(list(&dir).trusts(&id(9)), "late undo, then kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -515,24 +538,24 @@ mod tests {
         .unwrap();
         let s = FileStore::new(&dir);
         let repair = peer(5, "New Mac");
-        s.save(&repair).unwrap(); // re-pair in flight
+        let r = s.save(&repair).unwrap(); // re-pair in flight
         config::Paired::update(&dir, |l| ((), l.remove(&id(5).to_string()) > 0)).unwrap();
-        s.undo(&repair); // the re-pair fails afterwards
+        s.undo(&repair, r); // the re-pair fails afterwards
         assert!(
             !list(&dir).contains(&id(5)),
             "a forgotten device must stay forgotten"
         );
         // Same for a first pairing, forgotten by its name.
         let fresh = peer(6, "Phone");
-        s.save(&fresh).unwrap();
+        let f = s.save(&fresh).unwrap();
         config::Paired::update(&dir, |l| ((), l.remove("Phone") > 0)).unwrap();
-        s.undo(&fresh);
+        s.undo(&fresh, f);
         let l = list(&dir);
         assert!(l.devices.is_empty() && l.pending.is_empty());
         // Forgotten, then confirmed by the other side: still forgotten.
-        s.save(&fresh).unwrap();
+        let f = s.save(&fresh).unwrap();
         config::Paired::update(&dir, |l| ((), l.remove("Phone") > 0)).unwrap();
-        s.keep(&fresh);
+        s.keep(&fresh, f);
         assert!(!list(&dir).contains(&id(6)), "kept after a forget");
         // Forgotten between two attempts of the same device: once both are
         // taken back, it stays forgotten.
@@ -541,16 +564,86 @@ mod tests {
             ((), true)
         })
         .unwrap();
-        s.save(&repair).unwrap();
+        let r1 = s.save(&repair).unwrap();
         config::Paired::update(&dir, |l| ((), l.remove(&id(5).to_string()) > 0)).unwrap();
-        s.save(&repair).unwrap();
-        s.undo(&repair);
-        s.undo(&repair);
+        let r2 = s.save(&repair).unwrap();
+        s.undo(&repair, r1);
+        s.undo(&repair, r2);
         let l = list(&dir);
         assert!(
             !l.contains(&id(5)) && !l.is_pending(&id(5)),
             "a device forgotten between two attempts must stay forgotten"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sol + Astra, review of 1b1eaf8: two overlapping pairings of one device
+    /// with a forget between their saves. Neither attempt's keep or undo may
+    /// act on the other's save: the forgotten device stays forgotten.
+    #[test]
+    fn a_forget_between_overlapping_saves_stays_forgotten() {
+        let dir = scratch("fgen");
+        let s = FileStore::new(&dir);
+        let forget = |dir: &Path| {
+            config::Paired::update(dir, |l| ((), l.remove(&id(4).to_string()) > 0)).unwrap();
+        };
+        // save(A) -> forget -> save(B) -> keep(A) -> undo(B).
+        let a = s.save(&peer(4, "Mac")).unwrap();
+        forget(&dir);
+        let b = s.save(&peer(4, "Mac")).unwrap();
+        s.keep(&peer(4, "Mac"), a);
+        assert!(!list(&dir).trusts(&id(4)), "A's keep must not promote B");
+        s.undo(&peer(4, "Mac"), b);
+        let l = list(&dir);
+        assert!(
+            !l.contains(&id(4)) && !l.is_pending(&id(4)),
+            "keep(A), undo(B): forgotten"
+        );
+        // The reverse: save(A) -> forget -> save(B) -> undo(B) -> keep(A).
+        let a = s.save(&peer(4, "Mac")).unwrap();
+        forget(&dir);
+        let b = s.save(&peer(4, "Mac")).unwrap();
+        s.undo(&peer(4, "Mac"), b);
+        s.keep(&peer(4, "Mac"), a);
+        let l = list(&dir);
+        assert!(
+            !l.contains(&id(4)) && !l.is_pending(&id(4)),
+            "undo(B), keep(A): forgotten"
+        );
+        // Same from a confirmed entry (a re-pair, forgotten meanwhile).
+        config::Paired::update(&dir, |l| {
+            l.add(id(4), "Old Mac");
+            ((), true)
+        })
+        .unwrap();
+        let a = s.save(&peer(4, "Mac")).unwrap();
+        forget(&dir);
+        let b = s.save(&peer(4, "Mac")).unwrap();
+        s.keep(&peer(4, "Mac"), a);
+        s.undo(&peer(4, "Mac"), b);
+        let l = list(&dir);
+        assert!(!l.contains(&id(4)) && !l.is_pending(&id(4)), "re-pair");
+        // B is a real pairing after the forget: kept, it holds, whether A
+        // ends before or after it.
+        let a = s.save(&peer(4, "Mac")).unwrap();
+        forget(&dir);
+        let b = s.save(&peer(4, "Mac B")).unwrap();
+        s.undo(&peer(4, "Mac"), a);
+        assert!(list(&dir).is_pending(&id(4)), "A's undo leaves B's save");
+        s.keep(&peer(4, "Mac B"), b);
+        assert!(list(&dir).trusts(&id(4)), "B kept, A ended first");
+        assert_eq!(list(&dir).name(&id(4)), "Mac B");
+        forget(&dir);
+        let a = s.save(&peer(4, "Mac")).unwrap();
+        forget(&dir);
+        let b = s.save(&peer(4, "Mac B")).unwrap();
+        s.keep(&peer(4, "Mac B"), b);
+        assert!(list(&dir).trusts(&id(4)), "B kept");
+        s.keep(&peer(4, "Mac"), a);
+        s.undo(&peer(4, "Mac"), a); // a stale receipt, twice: no effect
+        let l = list(&dir);
+        assert!(l.trusts(&id(4)), "A ending after B changes nothing");
+        assert_eq!(l.name(&id(4)), "Mac B");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -562,15 +655,15 @@ mod tests {
         let s = FileStore::new(&dir);
         let joiner = peer(7, "Joiner");
         assert!(!list(&dir).trusts(&id(7)));
-        s.save(&joiner).unwrap();
+        let j1 = s.save(&joiner).unwrap();
         assert!(!list(&dir).trusts(&id(7)), "saved but not confirmed");
-        s.save(&joiner).unwrap(); // a second attempt of the same device
-        s.undo(&joiner);
+        let j2 = s.save(&joiner).unwrap(); // a second attempt of the same device
+        s.undo(&joiner, j1);
         assert!(
             !list(&dir).trusts(&id(7)),
             "the other attempt is still open"
         );
-        s.keep(&joiner);
+        s.keep(&joiner, j2);
         assert!(list(&dir).trusts(&id(7)), "kept: trusted now");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -583,17 +676,17 @@ mod tests {
         let dir = scratch("failclosed");
         let s = FileStore::new(&dir);
         let joiner = peer(8, "Joiner");
-        s.save(&joiner).unwrap();
+        let j = s.save(&joiner).unwrap();
         break_writes(&dir);
-        s.undo(&joiner);
+        s.undo(&joiner, j);
         let l = list(&dir);
         assert!(!l.trusts(&id(8)), "a failed rollback must fail closed");
         assert!(!l.contains(&id(8)));
         mend_writes(&dir);
         // A later attempt still works.
-        s.save(&joiner).unwrap();
+        let j = s.save(&joiner).unwrap();
         break_writes(&dir);
-        s.keep(&joiner);
+        s.keep(&joiner, j);
         assert!(
             !list(&dir).trusts(&id(8)),
             "an unwritten keep is not trusted"

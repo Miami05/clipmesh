@@ -546,7 +546,7 @@ struct GateStore {
 }
 
 impl core_net::PairStore for GateStore {
-    fn save(&self, _peer: &core_net::Paired) -> anyhow::Result<()> {
+    fn save(&self, _peer: &core_net::Paired) -> anyhow::Result<core_net::Receipt> {
         let _ = self.saved.lock().unwrap().send(());
         let _ = self
             .go
@@ -555,7 +555,7 @@ impl core_net::PairStore for GateStore {
             .recv_timeout(Duration::from_secs(20));
         anyhow::bail!("disk full")
     }
-    fn undo(&self, _peer: &core_net::Paired) {}
+    fn undo(&self, _peer: &core_net::Paired, _: core_net::Receipt) {}
 }
 
 /// Astra, 2d.3 review: the host stores the joiner before the joiner confirmed.
