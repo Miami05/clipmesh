@@ -29,7 +29,16 @@ function tab(show) {
 // the new code).
 let lastPairing = "idle";
 
+// The newest view shown so far: a status event and the reply to the
+// "status" command can arrive out of order, and an older view must never
+// paint over a newer one (e.g. hide a "Not saved" notice).
+let lastSeq = 0;
+
 function render(s) {
+  if (typeof s.seq === "number") {
+    if (s.seq < lastSeq) return;
+    lastSeq = s.seq;
+  }
   $("headline").textContent = s.headline;
   $("dot").classList.toggle("on", !!s.connected);
 

@@ -46,6 +46,9 @@ pub struct StatusDto {
     pub pairing_detail: Option<String>,
     /// Things the user should see until they are over (see [`notices`]).
     pub notices: Vec<String>,
+    /// Grows with every view built: the window drops a view older than the
+    /// one it shows (an event and a command reply can arrive out of order).
+    pub seq: u64,
 }
 
 /// The words for a device state, as the menu and window show them.
@@ -192,6 +195,7 @@ impl StatusDto {
             pairing,
             pairing_detail,
             notices,
+            seq: 0,
         }
     }
 }

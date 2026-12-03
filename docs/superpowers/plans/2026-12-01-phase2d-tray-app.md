@@ -158,14 +158,28 @@
   - Sleep vs. start: `apps/tray/src/lifecycle.rs` serializes every start and stop under one transition lock, so a start under way when sleep arrives is stopped by it. Test `a_stop_during_a_start_leaves_nothing_running`.
   - "Pair again" is shown: `ClipTx::close` remembers a `CLOSE_REFUSED` before replacing the close reason, so `was_refused()` survives. The first refusal is retried after 5 s without a message (the other side may still hold us as provisional for a moment); from the second on, `Status::refused_by` is set (shown as a notice), and the device is not dialled for 60 s. A new pairing, a forget or a real session clears it. Tests `a_device_forgotten_by_its_peer_is_told_to_pair_again`, `a_refusing_device_is_left_alone_for_a_while`.
   - The last "Password not sent" text also stays in the menu and window as a notice until it no longer holds (passwords off here or on there).
+- **Sol/Fable review of f215145 (2026-12-03), fixed:**
+  - Pending pairings live on disk (replaces the in-memory `pair::Provisional`). A save writes a `pending <code> <name>` line to `paired-devices.txt` in one atomic write. The line is never trusted (`Paired::trusts`) and blocks a confirmed entry of the same device during a re-pair. Older versions skip it, because "pending" is not a key.
+    - keep turns it into a confirmed entry, and only if the line is still there, so a forget in between stays forgotten. undo just drops the line, which restores the entry from before.
+    - A rollback or keep that cannot be written leaves the line in place, so the device stays untrusted (fail closed). After a crash the device stays untrusted too, and the next engine start drops stale lines under the device lock.
+    - Tests: `pending_pairings_are_kept_but_never_trusted`, `a_failed_rollback_or_keep_stays_untrusted`, `a_crash_before_the_confirmation_leaves_it_untrusted`.
+  - One `FileStore` per engine counts the open saves per device across every shown code and join. A late rollback of an aborted attempt therefore cannot remove a newer pairing of the same device. Cancelling also awaits the old pairing task. Test `a_late_rollback_never_removes_a_newer_pairing`.
+  - Tray redraws: every change asks for a redraw, and the drawing runs on the main thread, one at a time, reading the latest state then (`AppState::view`). A status redraw that was under way can no longer paint over the "Not saved" notice. The window drops older views by `StatusDto::seq`.
+  - Restarts keep the live choice: `Options::paused` / `Options::passwords_off` apply to `Control` and `Status` before the engine thread runs. The app passes its Pause and the passwords value the engine had after the user's last change, so a failed "off" save is not undone by sleep/wake or the retry, and there is no unpaused moment after waking. Tests `restart_keeps_live_pause_and_passwords_off` (engine) and `a_failed_passwords_off_shows_at_once_and_holds_across_a_restart` (tray, without Tauri).
+  - A refusal that arrives while a dial is still greeting is reported by `connect_clip` (`core_net::is_refusal`) and counted like one in a session. There is no deterministic test, because the timing is the peer's.
+  - Stray spaces were removed from the "passwords are off now..." text (asserted in `passwords_off_when_save_fails`), and the `target\release` typo is fixed.
+  - Native check of the tray redraw after this fix: not repeated here (owner/Fable).
 - **Not done / known:**
+  - "Pair again" reaches only the device that dials, which is the one with the smaller key. If that device forgets the other one, it stops dialling, and the forgotten device (the listener) never gets a connection to be refused on. It keeps showing the device as paired, not nearby or nearby, until it is forgotten or paired again there too. Not cheap to fix: the listener would have to dial as well, which breaks the one-dialler rule.
+  - After a peer dies uncleanly (power cut, sleep without our close), its session counts as live until the connection times out (QUIC idle timeout / IO timeout). Fable saw about 60 s of "connected", and the peer is told "busy" if it comes back sooner.
+  - `keep` writes to disk after the other side confirmed. If that write fails, this side stays untrusted while the other side lists us, so their sync is refused with "pair again".
   - The macOS-only code (`power.rs` NSWorkspace part, `set_activation_policy`) has not been compiled locally. CI on macOS is its first compile.
   - Windows does not tighten the config folder's access list yet (Unix sets 0700/0600). Still open.
   - There is no setting to turn off announcing on the local network (from 2d.2). Still open.
   - The menu is rebuilt on every status change.
   - Behaviour change: `clipd sync` without internet no longer fails after 30 s. It runs offline, so only devices on the same network can connect.
   - The same peer reconnecting while its old session is still believed live is turned away until that session ends. Before, it waited in iroh's queue for the same time.
-  - The Windows "Password not sent" notification only appears when the exe runs from `targetelease` (tauri-plugin-notification uses the bundle identifier as AppUserModelID, which needs a registered Start-menu shortcut). **2d.4 check:** the installer must register the AUMID / shortcut; verify the notification after installing. Until then the window/menu notice carries it.
+  - The Windows "Password not sent" notification only appears when the exe runs from `target\release` (tauri-plugin-notification uses the bundle identifier as AppUserModelID, which needs a registered Start-menu shortcut). **2d.4 check:** the installer must register the AUMID / shortcut; verify the notification after installing. Until then the window/menu notice carries it.
 
 ## 2d.4 — v0.1 release
 

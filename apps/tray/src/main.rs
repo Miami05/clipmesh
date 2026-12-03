@@ -24,6 +24,7 @@ mod status;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use core_app::config;
@@ -42,6 +43,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
+use tokio::sync::watch;
 
 const TRAY: &str = "main";
 const GREEN: &[u8] = include_bytes!("../icons/tray-green.png");
@@ -68,6 +70,12 @@ struct AppState {
     held_back: Mutex<Option<String>>,
     /// Pause, kept across a restart of the engine (sleep and wake).
     paused: Mutex<bool>,
+    /// "Also sync passwords" as the engine had it after the user's last
+    /// change, kept across a restart: an "off" that could not be saved must
+    /// not turn back on when the engine re-reads the settings file.
+    passwords: Mutex<Option<bool>>,
+    /// Numbers the views (see [`StatusDto::seq`]).
+    seq: AtomicU64,
     /// "Password not sent" notifications, at most one per [`NOTICE_GAP`]
     /// (kept across engine restarts).
     notices: Mutex<RateLimit>,
@@ -80,6 +88,61 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl AppState {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            life: Lifecycle::new(),
+            start_error: Mutex::new(None),
+            save_error: Mutex::new(None),
+            held_back: Mutex::new(None),
+            paused: Mutex::new(false),
+            passwords: Mutex::new(None),
+            seq: AtomicU64::new(0),
+            notices: Mutex::new(RateLimit::new(NOTICE_GAP)),
+            asking: Mutex::new(false),
+        }
+    }
+
+    /// Options for the next start of the engine: Pause and the user's live
+    /// passwords choice hold from its first moment (sleep/wake, the retry).
+    fn start_options(&self, base: Options) -> Options {
+        Options {
+            paused: *lock(&self.paused),
+            passwords_off: *lock(&self.passwords) == Some(false),
+            ..base
+        }
+    }
+
+    /// Starts the engine (unless halted or running), with [`Self::start_options`].
+    fn start(&self, base: Options) -> (Started<anyhow::Error>, Option<watch::Receiver<Status>>) {
+        let opts = self.start_options(base);
+        let mut status_rx = None;
+        let started = self.life.start(|| {
+            let (handle, rx) = engine::start(self.dir.clone(), opts)?;
+            status_rx = Some(rx);
+            anyhow::Ok(handle)
+        });
+        (started, status_rx)
+    }
+
+    /// Changes "Also sync passwords" now (no question asked), remembers the
+    /// outcome for restarts and for the notices.
+    fn set_passwords_now(&self, on: bool) {
+        let Ok(h) = self.handle() else { return };
+        let r = h.set_passwords(on);
+        *lock(&self.passwords) = Some(h.status().passwords);
+        self.saved(r);
+    }
+
+    /// What the tray and the window show, built from the latest state of
+    /// everything (engine status, start error, notices) at this moment.
+    fn view(&self) -> (Status, StatusDto) {
+        let s = self.status();
+        let mut dto = StatusDto::new(&s, self.start_error().as_deref(), self.notices(&s));
+        dto.seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        (s, dto)
+    }
+
     fn handle(&self) -> Result<EngineHandle, String> {
         self.life
             .get()
@@ -115,16 +178,7 @@ impl AppState {
 /// Starts the engine (unless halted or running); on failure tries again later.
 fn start_engine(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let paused = *lock(&state.paused);
-    let mut status_rx = None;
-    let started = state.life.start(|| {
-        let (handle, rx) = engine::start(state.dir.clone(), Options::app())?;
-        if paused {
-            handle.pause(true);
-        }
-        status_rx = Some(rx);
-        anyhow::Ok(handle)
-    });
+    let (started, status_rx) = state.start(Options::app());
     // Outside the transition: redrawing may wait for the main thread.
     match started {
         Started::Skipped => {}
@@ -173,7 +227,7 @@ async fn forward_status(app: AppHandle, mut rx: tokio::sync::watch::Receiver<Sta
                 *text = None;
             }
         }
-        show_status(&app, &s);
+        refresh(&app);
         if new_held_back {
             notify_held_back(&app, s.held_back_by.as_deref());
         }
@@ -212,9 +266,7 @@ fn request_passwords(app: &AppHandle, on: bool) {
     if !on {
         // Off applies at once even if it cannot be saved; then the menu and
         // the window say so.
-        if let Ok(h) = state.handle() {
-            state.saved(h.set_passwords(false));
-        }
+        state.set_passwords_now(false);
         refresh(app);
         return;
     }
@@ -243,23 +295,31 @@ fn request_passwords(app: &AppHandle, on: bool) {
                 *lock(&state.asking) = false;
                 // Fetched again: the engine may have restarted meanwhile
                 // (sleep and wake).
-                if yes && let Ok(h) = state.handle() {
-                    state.saved(h.set_passwords(true));
+                if yes {
+                    state.set_passwords_now(true);
                 }
                 refresh(&app);
             }
         });
 }
 
-/// Redraws from the current state (after a start error or a menu toggle).
+/// Redraws the tray and the window. Every change (engine status, a save
+/// error, a notice, a start error) asks for this; the drawing itself runs on
+/// the main thread, one at a time, and reads the state as it is then. So the
+/// last drawing always shows the latest state: a status redraw that was under
+/// way cannot paint over a newer "Not saved" notice (Fable, 2d.3 review).
 fn refresh(app: &AppHandle) {
-    let s = app.state::<AppState>().status();
-    show_status(app, &s);
+    let a = app.clone();
+    if let Err(e) = app.run_on_main_thread(move || draw(&a)) {
+        eprintln!("cannot redraw: {e}");
+    }
 }
 
-fn show_status(app: &AppHandle, s: &Status) {
+/// Draws the latest state (main thread only, see [`refresh`]).
+fn draw(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let dto = StatusDto::new(s, state.start_error().as_deref(), state.notices(s));
+    let (s, dto) = state.view();
+    let s = &s;
     if let Some(tray) = app.tray_by_id(TRAY) {
         let icon = if s.connected.is_some() { GREEN } else { GREY };
         if let Ok(img) = Image::from_bytes(icon) {
@@ -422,8 +482,7 @@ fn quit(app: &AppHandle) {
 
 #[tauri::command]
 fn status(state: tauri::State<'_, AppState>) -> StatusDto {
-    let s = state.status();
-    StatusDto::new(&s, state.start_error().as_deref(), state.notices(&s))
+    state.view().1
 }
 
 #[derive(Serialize)]
@@ -513,16 +572,7 @@ fn main() {
         ))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
-        .manage(AppState {
-            dir,
-            life: Lifecycle::new(),
-            start_error: Mutex::new(None),
-            save_error: Mutex::new(None),
-            held_back: Mutex::new(None),
-            paused: Mutex::new(false),
-            notices: Mutex::new(RateLimit::new(NOTICE_GAP)),
-            asking: Mutex::new(false),
-        })
+        .manage(AppState::new(dir))
         .invoke_handler(tauri::generate_handler![
             status,
             show_code,
@@ -588,4 +638,66 @@ fn main() {
         RunEvent::Exit => stop_engine(app, STOP_LIMIT, true),
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No clipboard, no network lookups: only the engine's settings matter.
+    fn test_options() -> Options {
+        Options {
+            sync: false,
+            relay: false,
+            discovery: false,
+            beacon: None,
+            ..Options::app()
+        }
+    }
+
+    /// Fable, 2d.3 review (seen natively 2/2): when turning passwords off
+    /// cannot be saved, the "Not saved" notice must be in the view at once
+    /// (every view reads the latest state; the window drops older views by
+    /// `seq`), and a restart (sleep/wake, the retry) must not turn passwords
+    /// back on from the stale file nor run unpaused for a moment.
+    #[test]
+    fn a_failed_passwords_off_shows_at_once_and_holds_across_a_restart() {
+        let dir = std::env::temp_dir().join(format!("clipmesh-tray-pw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.txt");
+        config::Settings { passwords: true }.save(&dir).unwrap();
+        let state = AppState::new(dir.clone());
+        let (started, _rx) = state.start(test_options());
+        assert!(matches!(started, Started::Yes));
+        assert!(state.view().0.passwords, "on from the file");
+        // settings.txt cannot be written any more.
+        std::fs::remove_file(&settings).unwrap();
+        std::fs::create_dir_all(settings.join("blocked")).unwrap();
+        state.set_passwords_now(false);
+        let (s, dto) = state.view();
+        assert!(!s.passwords, "off applies anyway");
+        assert!(
+            dto.notices.iter().any(|n| n.starts_with("Not saved")),
+            "the notice is in the very next view: {:?}",
+            dto.notices
+        );
+        assert!(state.view().1.seq > dto.seq, "views are numbered");
+        // Restart while the file (readable again) still says on, paused.
+        state
+            .life
+            .stop(false, |h| h.shutdown(Duration::from_secs(10)).unwrap());
+        std::fs::remove_dir_all(&settings).unwrap();
+        config::Settings { passwords: true }.save(&dir).unwrap();
+        *lock(&state.paused) = true;
+        let (started, _rx) = state.start(test_options());
+        assert!(matches!(started, Started::Yes));
+        let s = state.status();
+        assert!(!s.passwords, "the user's off holds across the restart");
+        assert!(s.paused, "paused from the first moment");
+        state
+            .life
+            .stop(true, |h| h.shutdown(Duration::from_secs(10)).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
