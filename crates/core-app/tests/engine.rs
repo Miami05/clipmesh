@@ -768,3 +768,106 @@ async fn a_session_ends_when_its_peer_gets_a_pending_line() -> anyhow::Result<()
     stop(&[&a, &b]);
     Ok(())
 }
+
+/// Two paired + connected devices; returns (dialler, listener).
+async fn pair_connected_dialler_first(tag: &str, window: u64) -> anyhow::Result<(Dev, Dev)> {
+    let mk = |n: String| {
+        start_dev(
+            fresh_dir(&n),
+            Options {
+                host_window: Duration::from_secs(window),
+                ..options(&n)
+            },
+            TestClip::default(),
+        )
+    };
+    let mut a = mk(format!("{tag}-a"))?;
+    let mut b = mk(format!("{tag}-b"))?;
+    pair(&a, &b).await?;
+    assert!(connected(&mut a, &mut b).await);
+    Ok(if a.id.as_bytes() < b.id.as_bytes() {
+        (a, b)
+    } else {
+        (b, a)
+    })
+}
+
+/// The dialler `d` shows a code; a joiner with the listener's identity gets
+/// as far as d's save (real pending line through the engine's own store),
+/// d's session ends, then the joiner fails and d takes the line back.
+async fn pending_line_cut_then_taken_back(
+    d: &mut Dev,
+    l: &Dev,
+) -> anyhow::Result<core_app::engine::HostPairing> {
+    let lid = l.id;
+    let code = d.handle.pair_host().await?;
+    let addr = d.handle.endpoint_addr().await?;
+    let j = Arc::new(core_net::Node::bind_with(Some(config::device_key(&l.dir)?), false).await?);
+    assert_eq!(j.endpoint_id(), lid);
+    let (saved_tx, saved_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let store = Arc::new(GateStore {
+        saved: Mutex::new(saved_tx),
+        go: Mutex::new(go_rx),
+    });
+    let (jn, st, pin) = (j.clone(), store.clone(), code.pin.clone());
+    let joiner = tokio::spawn(async move { jn.pair_join(addr, &pin, "again", &*st).await });
+    tokio::task::spawn_blocking(move || saved_rx.recv_timeout(Duration::from_secs(20))).await??;
+    assert!(config::Paired::load(&d.dir)?.is_pending(&lid));
+    assert!(
+        wait_status(d, 10, |s| s.connected.is_none()).await,
+        "the pending line must end the session"
+    );
+    // Let the dialler reach its idle wait with the line still there.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let _ = go_tx.send(());
+    assert!(joiner.await?.is_err());
+    let mut gone = false;
+    for _ in 0..100 {
+        let list = config::Paired::load(&d.dir)?;
+        if !list.is_pending(&lid) {
+            assert!(list.trusts(&lid), "the earlier entry is back");
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gone, "line taken back");
+    j.close().await;
+    Ok(code)
+}
+
+/// A re-pair of the connected device that fails after its save ends the
+/// session (pending line) and takes the line back: the dialler dials again
+/// at once, without waiting for the shown code to run out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ended_by_a_failed_repair_comes_back() -> anyhow::Result<()> {
+    let (mut d, mut l) = pair_connected_dialler_first("redial1", 120).await?;
+    let lid = l.id;
+    let code = pending_line_cut_then_taken_back(&mut d, &l).await?;
+    assert!(
+        wait_status(&mut d, 10, |s| s.connected_id == Some(lid)).await,
+        "the dialler must reconnect once the pending line is gone"
+    );
+    assert!(connected(&mut d, &mut l).await);
+    drop(code);
+    stop(&[&d, &l]);
+    Ok(())
+}
+
+/// The same, when the user then cancels the shown code.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ended_by_a_repair_comes_back_after_cancel() -> anyhow::Result<()> {
+    let (mut d, mut l) = pair_connected_dialler_first("redial2", 120).await?;
+    let lid = l.id;
+    let code = pending_line_cut_then_taken_back(&mut d, &l).await?;
+    d.handle.cancel_pairing();
+    assert!(
+        wait_status(&mut d, 10, |s| s.connected_id == Some(lid)).await,
+        "the dialler must reconnect after the cancel"
+    );
+    assert!(connected(&mut d, &mut l).await);
+    drop(code);
+    stop(&[&d, &l]);
+    Ok(())
+}

@@ -155,7 +155,19 @@ impl AppState {
                 *lock(&self.passwords) = Some(h.status().passwords);
                 self.saved(r);
             }
-            None if !on => *lock(&self.passwords) = Some(false),
+            None if !on => {
+                // Remembered for the next start, and saved so an app restart
+                // keeps it off too.
+                *lock(&self.passwords) = Some(false);
+                let r = config::Settings { passwords: false }
+                    .save(&self.dir)
+                    .map_err(|e| {
+                        e.context(
+                            "passwords are off now, but the setting could not be saved                              (the next start may turn them on again)",
+                        )
+                    });
+                self.saved(r);
+            }
             None => {}
         });
     }

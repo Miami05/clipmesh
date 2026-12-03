@@ -784,12 +784,7 @@ fn finish_pairing(shared: &Shared, r: &anyhow::Result<Paired>) {
             shared.paired_rev.send_modify(|n| *n += 1);
             PairingState::Paired(peer.name.clone())
         }
-        Err(e) => {
-            // A failed pairing may have taken back a pending line: dial again,
-            // since a session it ended is not restarted otherwise.
-            shared.paired_rev.send_modify(|n| *n += 1);
-            PairingState::Failed(format!("{e:#}"))
-        }
+        Err(e) => PairingState::Failed(format!("{e:#}")),
     };
     shared.status.send_modify(|s| s.pairing = state);
 }
@@ -983,6 +978,13 @@ async fn serve<C: EngineClipboard>(
             .filter(|id| trusted(&paired, id))
             .filter(|id| refused.may_dial(id, now))
             .collect();
+        // Paired devices we would dial but do not trust right now (a pairing of
+        // them is in flight): looked at again every second, so a pending line
+        // taken back (failed, cancelled or expired pairing) dials them again.
+        let held_back = paired
+            .devices
+            .iter()
+            .any(|d| me.as_bytes() < d.id.as_bytes() && !trusted(&paired, &d.id));
         let retry_at = refused.next_end(now);
         round = round.wrapping_add(1);
         let (tx, rx) = {
@@ -1011,6 +1013,17 @@ async fn serve<C: EngineClipboard>(
                     },
                     // Paired list changed (a new device to dial): start over.
                     _ = paired_rev.changed() => continue 'rounds,
+                    // A held-back device may be trusted again.
+                    _ = tokio::time::sleep(Duration::from_secs(1)), if held_back => {
+                        let fresh = config::Paired::load(dir)?;
+                        if paired.devices.iter().any(|d| {
+                            me.as_bytes() < d.id.as_bytes()
+                                && !trusted(&paired, &d.id)
+                                && trusted(&fresh, &d.id)
+                        }) {
+                            continue 'rounds;
+                        }
+                    }
                     // A device that refused us may be dialled again.
                     _ = tokio::time::sleep_until(retry_at.unwrap_or(now)), if retry_at.is_some() => {
                         continue 'rounds

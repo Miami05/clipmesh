@@ -33,6 +33,8 @@ let lastPairing = "idle";
 // "status" command can arrive out of order, and an older view must never
 // paint over a newer one (e.g. hide a "Not saved" notice).
 let lastSeq = 0;
+// Forget asks for a second click within 4 s: { id, until } of the armed one.
+let forgetArmed = null;
 
 function render(s) {
   if (typeof s.seq === "number") {
@@ -61,6 +63,8 @@ function render(s) {
   pwLine.classList.toggle("warn", !!s.passwords_warn);
 
   const list = $("devices");
+  // Redrawn on every status change: an armed Forget stays armed across it.
+  const armedNow = forgetArmed && forgetArmed.until > Date.now() ? forgetArmed.id : null;
   list.replaceChildren();
   if (s.devices.length === 0) {
     const li = document.createElement("li");
@@ -82,17 +86,21 @@ function render(s) {
       // In-page confirmation: the webview's confirm() is not available
       // everywhere (macOS WKWebView in wry).
       const b = document.createElement("button");
-      b.textContent = "Forget";
+      b.textContent = armedNow === d.id ? "Click again to forget" : "Forget";
       b.addEventListener("click", async () => {
-        if (b.dataset.armed !== "1") {
-          b.dataset.armed = "1";
+        const armed = forgetArmed && forgetArmed.id === d.id && forgetArmed.until > Date.now();
+        if (!armed) {
+          forgetArmed = { id: d.id, until: Date.now() + 4000 };
           b.textContent = "Click again to forget";
           setTimeout(() => {
-            b.dataset.armed = "";
-            b.textContent = "Forget";
+            if (forgetArmed && forgetArmed.id === d.id && forgetArmed.until <= Date.now()) {
+              forgetArmed = null;
+              b.textContent = "Forget";
+            }
           }, 4000);
           return;
         }
+        forgetArmed = null;
         try {
           await invoke("forget", { id: d.id });
         } catch (e) {
