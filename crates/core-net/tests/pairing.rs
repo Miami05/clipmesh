@@ -323,14 +323,20 @@ async fn unpaired_device_is_refused_for_sync() -> anyhow::Result<()> {
         b.close().await;
         refused
     });
-    let (tx, mut rx) = a.connect_clip(addr).await?;
-    // The refused side gets no clips, only the end of the connection.
-    let got = tokio::time::timeout(LIMIT, rx.recv()).await?;
-    assert!(got.is_err() || got.as_ref().is_ok_and(|g| g.is_none()));
-    assert!(
-        tx.link().was_refused(),
-        "A must learn it was refused as unpaired"
-    );
+    // The refusal can arrive while A is still greeting (connect_clip then
+    // says so: `is_refusal`), or once the channel is up.
+    match a.connect_clip(addr).await {
+        Err(e) => assert!(core_net::is_refusal(&e), "refused, not {e:#}"),
+        Ok((tx, mut rx)) => {
+            // The refused side gets no clips, only the end of the connection.
+            let got = tokio::time::timeout(LIMIT, rx.recv()).await?;
+            assert!(got.is_err() || got.as_ref().is_ok_and(|g| g.is_none()));
+            assert!(
+                tx.link().was_refused(),
+                "A must learn it was refused as unpaired"
+            );
+        }
+    }
     assert!(tokio::time::timeout(LIMIT, b_task).await??);
     a.close().await;
     Ok(())

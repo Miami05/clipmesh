@@ -581,16 +581,22 @@ async fn a_pairing_not_confirmed_yet_cannot_sync() -> anyhow::Result<()> {
     // A has stored J as pending (and told it "saved"); J has not confirmed yet.
     let list = config::Paired::load(&a.dir)?;
     assert!(list.is_pending(&jid) && !list.trusts(&jid));
-    let (tx, mut rx) = j.connect_clip(addr).await?;
-    let got = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
-    assert!(
-        !matches!(got, Ok(Ok(Some(_)))),
-        "an unconfirmed pairing must not receive clips: {got:?}"
-    );
-    assert!(
-        tx.link().was_refused(),
-        "an unconfirmed pairing must be refused for sync"
-    );
+    // The refusal can arrive while the dial is still greeting (then
+    // connect_clip says so), or once the channel is up.
+    match j.connect_clip(addr).await {
+        Err(e) => assert!(core_net::is_refusal(&e), "refused, not {e:#}"),
+        Ok((tx, mut rx)) => {
+            let got = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+            assert!(
+                !matches!(got, Ok(Ok(Some(_)))),
+                "an unconfirmed pairing must not receive clips: {got:?}"
+            );
+            assert!(
+                tx.link().was_refused(),
+                "an unconfirmed pairing must be refused for sync"
+            );
+        }
+    }
     let _ = go_tx.send(());
     assert!(joiner.await?.is_err(), "J could not store: no pairing");
     // A takes its entry back.
