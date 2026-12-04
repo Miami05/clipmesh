@@ -9,5 +9,5 @@ repository.workspace = true
 [dependencies]
 anyhow = "1"
 blake3 = "1"
-core-net = { version = "0.0.1", path = "../core-net" }
+core-net = { version = "0.1.0", path = "../core-net" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
