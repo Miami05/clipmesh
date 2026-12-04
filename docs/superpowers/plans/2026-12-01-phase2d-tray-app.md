@@ -242,3 +242,22 @@
 
 - Signing: **unsigned v0.1** (recommended) vs paying for certificates now (Apple 99 €/yr; a Windows certificate costs more).
 - Name/icon: keep "clipmesh" plus a simple generated icon for v0.1.
+
+**Owner end-to-end test with installed apps (2026-12-04):**
+- Installed Windows app ↔ Mac app (dmg built locally). Copies go both ways.
+- Windows → Mac password sync works (first time tested in this direction).
+- The **Windows "Password not sent" toast appears** after a real install (AUMID shortcut OK).
+- **Found: browser passwords are not recognised.**
+  - A real password copied from Edge's password manager on Windows reached the Mac with passwords **off** on Windows.
+  - The clip had no marker formats (only UnicodeText/Text), so it counted as normal text; it was also not cleared after 30 s.
+  - For v0.1 this is documented prominently (README warning box, SECURITY.md, release notes): Pause before copying one.
+- **Not seen yet:** the macOS "Password not sent" notification. Windows was off and the Mac on, a Passwords copy stayed home (correct), but no notification appeared. The owner is checking whether the menu shows the notice and the macOS notification permission. To investigate.
+
+## Next after v0.1 — 2f: browser passwords (owner, 2026-12-04)
+
+- Goal: recognise passwords copied from the password managers of **Edge, Chrome, Firefox and Safari**, and from websites, on Windows and macOS. Do not sync them unless *Also sync passwords* is on on both sides, and then send them marked and cleared after 30 s.
+- Ideas to evaluate:
+  - Windows: the foreground window or process when the clipboard changes (as macOS already does with `lsappinfo`), plus the window title / URL of the browser's password page (`edge://wallet/passwords`, `chrome://password-manager`, `about:logins`), which is localized and fragile.
+  - Check which browsers mark copies at all (Chromium's confidential clipboard data on some platforms), and whether a page can mark a copy.
+  - Heuristic: a short single-word clip copied from a browser shortly after an autofill.
+- Must fail closed where unsure, and never block normal copies from browsers.
