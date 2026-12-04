@@ -128,8 +128,12 @@ impl Clipboard for MemClipboard {
 #[derive(Default)]
 pub struct LoopGuard {
     last: Option<blake3::Hash>,
-    /// `last` was sent by this device, so copying it again sends it again.
+    /// `last` was sent (or deliberately held back as a password) by this device,
+    /// so copying it again counts as a new copy.
     sent: bool,
+    /// The last text this device handled as a password. It is always treated as
+    /// one again, even if a later rewrite of the clipboard lost its marker.
+    secret: Option<blake3::Hash>,
     /// The clipboard's change token when `last` was last confirmed.
     token: Option<u64>,
 }
@@ -154,6 +158,20 @@ impl LoopGuard {
     pub fn sent(&mut self, text: &str) {
         self.local_change(text);
         self.sent = !text.is_empty();
+    }
+
+    /// Records `text` as a password this device sent or held back: copying it
+    /// again counts as a new copy, and it is always handled as a password.
+    pub fn handled_secret(&mut self, text: &str) {
+        self.sent(text);
+        if !text.is_empty() {
+            self.secret = Some(blake3::hash(text.as_bytes()));
+        }
+    }
+
+    /// True if `text` is the last text this device handled as a password.
+    pub fn was_secret(&self, text: &str) -> bool {
+        !text.is_empty() && self.secret == Some(blake3::hash(text.as_bytes()))
     }
 
     /// Marks what is on the clipboard now as seen without sending it (at start
@@ -300,6 +318,23 @@ mod tests {
         g.sync_token("other", Some(3));
         g.sync_token("other", Some(4));
         assert!(g.is_new("other"));
+    }
+
+    #[test]
+    fn a_password_stays_a_password() {
+        let mut g = LoopGuard::default();
+        g.handled_secret("pw");
+        assert!(g.was_secret("pw"));
+        assert!(!g.was_secret("other"));
+        // Copied again (token moved): new, and still a password.
+        g.set_token(Some(1));
+        g.sync_token("pw", Some(2));
+        assert!(g.is_new("pw"));
+        g.reset();
+        assert!(
+            g.was_secret("pw"),
+            "kept even when the clipboard was emptied"
+        );
     }
 
     #[test]

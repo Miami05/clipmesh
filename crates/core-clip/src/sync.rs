@@ -445,7 +445,9 @@ fn observe<C: Clipboard>(clip: &mut C, guard: &mut LoopGuard) -> Seen {
     }
     // The same text copied again counts as a new copy.
     guard.sync_token(&text, token_before);
-    if sensitive_before || sensitive_after {
+    // A text sent or held back as a password stays one, even if a rewrite of
+    // the clipboard dropped its marker (or, on macOS, another app was in front).
+    if sensitive_before || sensitive_after || guard.was_secret(&text) {
         Seen::Sensitive(text)
     } else {
         Seen::Clean(text, token_before)
@@ -467,7 +469,11 @@ async fn send_now(
         eprintln!("skipped a clip larger than 1 MiB");
         return Ok(());
     }
-    guard.sent(text);
+    if sensitive {
+        guard.handled_secret(text);
+    } else {
+        guard.sent(text);
+    }
     out.tx.send_clip(text, sensitive).await
 }
 
@@ -489,7 +495,9 @@ async fn sensitive_copy(
     } else if out.passwords() && !out.tx.peer_answered() {
         Ok(()) // look again on the next tick
     } else if out.passwords() {
-        guard.local_change(text);
+        // Held back: copying it again (e.g. once the peer turned passwords on)
+        // tries again.
+        guard.handled_secret(text);
         eprintln!(
             "did not send a password - the other device does not accept passwords \
              (start its sync with  --with-passwords )"
@@ -497,7 +505,7 @@ async fn sensitive_copy(
         out.report(SyncEvent::PasswordHeldBack);
         Ok(())
     } else {
-        guard.local_change(text);
+        guard.handled_secret(text);
         eprintln!("skipped sensitive clip");
         Ok(())
     }
