@@ -1,108 +1,102 @@
 //! `clipd pair`: shows a 6-digit code and waits; `clipd pair <code>` joins.
 //!
-//! On the same network the joining device finds the other one by itself: the
-//! waiting device announces its device key by UDP broadcast. Across networks the
-//! joiner also needs the long connection code: `clipd pair <connection-code> <code>`.
-//! The broadcast is only a hint — who may pair is decided by the 6-digit code.
+//! Both run the shared engine in pairing-only mode (no clipboard), so the CLI
+//! and the tray app pair through the same code path (`core_app::pair`).
 
-use std::collections::HashSet;
 use std::io::Write;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
-use core_crypto::pairing::{is_pin, new_pin};
-use core_net::{Node, Paired};
+use core_app::engine::{self, EngineHandle, Options, Phase, Status};
+use core_app::pair::JoinTarget;
+use core_app::{config, printable};
+use core_crypto::pairing::is_pin;
+use core_net::Paired;
 use iroh::EndpointId;
-use tokio::net::UdpSocket;
+use tokio::sync::watch;
 
-use core_app::config;
-
-/// UDP port for "a device is waiting to pair" announcements.
-const BEACON_PORT: u16 = 47823;
-const BEACON_PREFIX: &str = "clipmesh-pair/0 ";
-/// How long `clipd pair` keeps its code valid.
-const HOST_WINDOW: Duration = Duration::from_secs(5 * 60);
-/// How long the joiner listens for a waiting device on the network.
-const SEARCH_WINDOW: Duration = Duration::from_secs(30);
-/// Failed attempts allowed before the waiting device gives up. Every failure
-/// counts (not just a clear "wrong code"), so a broken-off attempt cannot be
-/// used as a free guess.
-const MAX_FAILED: u32 = 5;
-/// Devices the joiner tries at most: each costs one guess of its code, so a fake
-/// device on the network announcing many identities gets only a few guesses.
-const MAX_DEVICES: usize = 3;
-/// After a "wrong code" answer, how long the joiner still looks for another
-/// device (that answer may have come from a fake one).
-const WRONG_CODE_GRACE: Duration = Duration::from_secs(3);
-
-async fn start_node() -> anyhow::Result<(Node, std::path::PathBuf, config::Lock)> {
+fn start() -> anyhow::Result<(EngineHandle, watch::Receiver<Status>)> {
     let dir = config::dir()?;
-    // Same device key as sync: two running copies would fight over relay delivery.
-    let lock = config::lock(&dir)?;
-    let node = Node::bind_with(Some(config::device_key(&dir)?), true).await?;
-    eprintln!("connecting to the network...");
-    node.online().await?;
-    Ok((node, dir, lock))
+    // Same lock as sync: two running copies would fight over the device key.
+    engine::start(dir, Options::pairing_only())
 }
 
-fn remember(dir: &std::path::Path, peer: &Paired) -> anyhow::Result<()> {
-    config::Paired::update(dir, |list| {
-        list.add(peer.id, &peer.name);
-        ((), true)
-    })?;
+/// Waits (bounded) until the relay network answers, as `clipd pair` did before
+/// the engine: the connection code only works across networks once online.
+async fn online(status: &mut watch::Receiver<Status>) -> anyhow::Result<()> {
+    let wait = async {
+        loop {
+            match &status.borrow_and_update().phase {
+                Phase::Online => return Ok(()),
+                Phase::Failed(e) => return Err(anyhow!("{e}")),
+                Phase::Stopped => return Err(anyhow!("clipmesh stopped")),
+                _ => {}
+            }
+            if status.changed().await.is_err() {
+                return Err(anyhow!("clipmesh stopped"));
+            }
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(30), wait).await {
+        Ok(r) => r,
+        Err(_) => {
+            eprintln!(
+                "the relay network is not reachable - only a device on this network can pair"
+            );
+            Ok(())
+        }
+    }
+}
+
+fn paired(peer: &Paired) -> anyhow::Result<()> {
     writeln!(
         std::io::stdout(),
         "paired with {} - now run  clipd sync  on both devices",
-        peer.name
+        printable(&peer.name)
     )?;
     Ok(())
 }
 
+/// Ends the engine and returns `result`, or the engine's own error.
+async fn finish<T>(handle: EngineHandle, result: anyhow::Result<T>) -> anyhow::Result<T> {
+    let stopped = handle.stop().await;
+    let value = result?;
+    stopped.map_err(|e| anyhow!("{e}"))?;
+    Ok(value)
+}
+
 /// Shows a code and waits for another device to type it.
 pub async fn host() -> anyhow::Result<()> {
-    let (node, dir, _lock) = start_node().await?;
-    let pin = new_pin()?;
-    let mut out = std::io::stdout().lock();
-    writeln!(out, "pairing code: {} {}", &pin[..3], &pin[3..])?;
-    writeln!(out, "on the other device run:  clipd pair {pin}")?;
-    writeln!(
-        out,
-        "(not on the same network? run:  clipd pair {} {pin})",
-        node.id()
-    )?;
-    drop(out);
-    eprintln!("waiting up to 5 minutes...");
-
-    let beacon = tokio::spawn(announce(node.endpoint_id()));
-    let name = config::device_name();
-    let result = tokio::time::timeout(HOST_WINDOW, async {
-        let mut failed = 0;
-        while let Some(pending) = node.accept().await {
-            match node.pair_host(pending, &pin, &name).await {
-                Ok(peer) => return Ok(peer),
-                // A paired device trying to sync with us is not a guess.
-                Err(e) if format!("{e:#}").contains("not a pairing request") => {}
-                Err(e) => {
-                    eprintln!(
-                        "pairing attempt failed: {}",
-                        core_app::printable(&format!("{e:#}"))
-                    );
-                    failed += 1;
-                    if failed >= MAX_FAILED {
-                        bail!("too many failed attempts - run  clipd pair  again for a new code");
-                    }
+    let (handle, mut status) = start()?;
+    let result = async {
+        online(&mut status).await?;
+        let pairing = handle.pair_host().await?;
+        let pin = &pairing.pin;
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "pairing code: {} {}", &pin[..3], &pin[3..])?;
+        writeln!(out, "on the other device run:  clipd pair {pin}")?;
+        writeln!(
+            out,
+            "(not on the same network? run:  clipd pair {} {pin})",
+            pairing.code
+        )?;
+        drop(out);
+        eprintln!("waiting up to 5 minutes...");
+        let peer = pairing
+            .result
+            .await
+            .map_err(|_| anyhow!("clipmesh stopped"))?
+            .map_err(|e| {
+                if format!("{e:#}").contains("too many failed attempts") {
+                    anyhow!("too many failed attempts - run  clipd pair  again for a new code")
+                } else {
+                    e
                 }
-            }
-        }
-        Err(anyhow!("network endpoint closed"))
-    })
-    .await
-    .map_err(|_| anyhow!("no device paired within 5 minutes"))
-    .and_then(|r| r);
-    beacon.abort();
-    let result = result.and_then(|peer| remember(&dir, &peer));
-    node.close().await;
-    result
+            })?;
+        paired(&peer)
+    }
+    .await;
+    finish(handle, result).await
 }
 
 /// Types a code shown on another device. `code` = its connection code if given,
@@ -111,126 +105,30 @@ pub async fn join(code: Option<EndpointId>, pin: &str) -> anyhow::Result<()> {
     if !is_pin(pin) {
         bail!("the pairing code is 6 digits, e.g.  clipd pair 482913");
     }
-    // Listen before going online, so no announcement is missed.
-    let socket = match code {
-        Some(_) => None,
-        None => Some(UdpSocket::bind(("0.0.0.0", BEACON_PORT)).await.map_err(|e| {
-            anyhow!(
-                "cannot listen on the local network ({e}) - use  clipd pair <connection-code> {pin}"
-            )
-        })?),
-    };
-    let (node, dir, _lock) = start_node().await?;
-    let name = config::device_name();
-    let result = match (code, socket) {
-        (Some(id), _) => node.pair_join(id, pin, &name).await,
-        (None, Some(socket)) => search_and_join(&node, socket, pin, &name).await,
-        (None, None) => Err(anyhow!("no connection code and no network search")),
-    };
-    let result = result.and_then(|peer| remember(&dir, &peer));
-    node.close().await;
-    result
-}
-
-async fn search_and_join(
-    node: &Node,
-    socket: UdpSocket,
-    pin: &str,
-    name: &str,
-) -> anyhow::Result<Paired> {
-    eprintln!("looking for the other device on this network...");
-    let me = node.endpoint_id();
-    let mut tried = HashSet::new();
-    let mut deadline = tokio::time::Instant::now() + SEARCH_WINDOW;
-    // A "wrong code" answer is not final: anyone on the network can send a
-    // beacon and answer that, which would end the search before the real device
-    // is reached. Keep looking a little longer (still at most MAX_DEVICES
-    // guesses), then report it.
-    let mut wrong_code: Option<anyhow::Error> = None;
-    let mut buf = [0u8; 256];
-    loop {
-        let n = match tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await {
-            Err(_) => {
-                if let Some(e) = wrong_code {
-                    return Err(e);
-                }
-                bail!(
+    let (handle, mut status) = start()?;
+    let result = async {
+        let target = match code {
+            Some(id) => {
+                online(&mut status).await?;
+                JoinTarget::Device(id)
+            }
+            None => JoinTarget::Search,
+        };
+        let peer = handle.pair_join(target, pin).await.map_err(|e| {
+            let msg = format!("{e:#}");
+            if msg.contains("no waiting device found") {
+                anyhow!(
                     "no waiting device found on this network - make sure  clipd pair  runs on the \
                      other device, or use  clipd pair <connection-code> {pin}"
                 )
+            } else if msg.contains("cannot listen on the local network") {
+                anyhow!("{msg} - use  clipd pair <connection-code> {pin}")
+            } else {
+                e
             }
-            Ok(Err(_)) => continue,
-            Ok(Ok((n, _))) => n,
-        };
-        let Some(id) = parse_beacon(&buf[..n]) else {
-            continue;
-        };
-        if id == me || !tried.insert(id) {
-            continue;
-        }
-        eprintln!("found a device, checking the code...");
-        match node.pair_join(id, pin, name).await {
-            Ok(peer) => return Ok(peer),
-            Err(e) => {
-                eprintln!(
-                    "could not pair with that device: {}",
-                    core_app::printable(&format!("{e:#}"))
-                );
-                if format!("{e:#}").contains("wrong pairing code") {
-                    deadline = deadline.min(tokio::time::Instant::now() + WRONG_CODE_GRACE);
-                    if tried.len() >= MAX_DEVICES {
-                        return Err(e);
-                    }
-                    wrong_code = Some(e);
-                    continue;
-                }
-                if tried.len() >= MAX_DEVICES {
-                    bail!(
-                        "tried {MAX_DEVICES} devices without success - run  clipd pair  again on the other device"
-                    );
-                }
-            }
-        }
+        })?;
+        paired(&peer)
     }
-}
-
-/// Announces "this device is waiting to pair" once per second.
-async fn announce(id: EndpointId) {
-    let Ok(socket) = UdpSocket::bind(("0.0.0.0", 0)).await else {
-        return;
-    };
-    if socket.set_broadcast(true).is_err() {
-        return;
-    }
-    let msg = format!("{BEACON_PREFIX}{id}");
-    loop {
-        let _ = socket
-            .send_to(msg.as_bytes(), ("255.255.255.255", BEACON_PORT))
-            .await;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
-
-fn parse_beacon(bytes: &[u8]) -> Option<EndpointId> {
-    std::str::from_utf8(bytes)
-        .ok()?
-        .strip_prefix(BEACON_PREFIX)?
-        .trim()
-        .parse()
-        .ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn beacon_round_trip_and_garbage() {
-        let id = iroh::SecretKey::from_bytes(&[7; 32]).public();
-        let msg = format!("{BEACON_PREFIX}{id}");
-        assert_eq!(parse_beacon(msg.as_bytes()), Some(id));
-        assert_eq!(parse_beacon(b"hello"), None);
-        assert_eq!(parse_beacon(b"clipmesh-pair/0 nope"), None);
-        assert_eq!(parse_beacon(&[0xff, 0xfe]), None);
-    }
+    .await;
+    finish(handle, result).await
 }

@@ -1,0 +1,38 @@
+:root {
+  color-scheme: light dark;
+  --accent: #2ea043;
+  --muted: #8c8c8c;
+  --line: rgba(128, 128, 128, 0.25);
+  font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+body { margin: 0; padding: 16px 18px; }
+header { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-bottom: 12px; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+.dot.on { background: var(--accent); }
+h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 16px 0 8px; }
+.tabs { display: flex; gap: 4px; margin-bottom: 10px; }
+.tab { flex: 1; padding: 6px; border: 1px solid var(--line); background: none; border-radius: 6px; cursor: pointer; color: inherit; }
+.tab.active { border-color: var(--accent); font-weight: 600; }
+.hint { color: var(--muted); margin: 4px 0 10px; font-size: 13px; }
+.primary { padding: 7px 16px; border: 0; border-radius: 6px; background: var(--accent); color: #fff; cursor: pointer; font-weight: 600; }
+.primary:disabled { opacity: 0.45; cursor: default; }
+.link { background: none; border: 0; color: var(--muted); text-decoration: underline; cursor: pointer; padding: 0; margin-top: 8px; }
+.pin { font: 600 34px/1.2 ui-monospace, "Cascadia Mono", Menlo, monospace; letter-spacing: 0.18em; margin: 6px 0; }
+.conn { display: block; word-break: break-all; font-size: 11px; user-select: all; }
+.boxes { display: flex; gap: 6px; margin-bottom: 10px; }
+.boxes input { width: 38px; height: 44px; text-align: center; font: 600 22px ui-monospace, monospace; border: 1px solid var(--line); border-radius: 6px; background: none; color: inherit; }
+.boxes input:focus { outline: 2px solid var(--accent); }
+details { margin-bottom: 10px; color: var(--muted); }
+.conn-input { width: 100%; box-sizing: border-box; margin-top: 6px; padding: 5px; font-size: 11px; }
+.message { min-height: 1.4em; margin: 10px 0 0; }
+.message.error { color: #d1242f; }
+.devices { list-style: none; margin: 0; padding: 0; }
+.devices li { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.devices .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.devices .state { color: var(--muted); font-size: 12px; }
+.devices button { background: none; border: 1px solid var(--line); border-radius: 5px; padding: 2px 8px; cursor: pointer; color: inherit; }
+.empty { color: var(--muted); }
+.switch { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.hint.warn { color: #bf8700; font-weight: 600; }
+.notices { list-style: none; margin: 0 0 8px; padding: 0; color: #bf8700; font-weight: 600; }
+.notices li { padding: 2px 0; overflow-wrap: anywhere; }

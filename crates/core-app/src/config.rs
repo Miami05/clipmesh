@@ -117,11 +117,41 @@ pub struct Device {
     pub name: String,
 }
 
-/// The devices this one is paired with. File format: one `<code> <name>` per line.
+/// The devices this one is paired with. File format: one `<code> <name>` per
+/// line; a pairing that the other device has not confirmed yet is a
+/// `pending:<generation> <code> <name>` line.
+///
+/// `devices` holds the confirmed pairings only. A pending line is never
+/// trusted: it does not count in [`Paired::contains`], it blocks a confirmed
+/// entry of the same device in [`Paired::trusts`] (a re-pair in flight), and
+/// older versions skip it ("pending" is not a device key). Being on disk, it
+/// survives a crash: a pairing cut off before its confirmation stays untrusted
+/// after a restart (the engine drops such stale lines when it starts).
+///
+/// The generation tells pairings of the same device apart across a forget: a
+/// save that finds no pending line starts a new generation, and a keep or undo
+/// acts only on the generation it saved. A forget drops the line, so an
+/// attempt that saved before the forget can never touch (promote or drop) the
+/// line of an attempt that saved after it. Read from the file, so a
+/// `clipd forget` from another process counts too.
 #[derive(Debug, Default)]
 pub struct Paired {
     pub devices: Vec<Device>,
+    /// Pairings not confirmed by the other device yet (at most one per device).
+    pub pending: Vec<Pending>,
 }
+
+/// A pairing not confirmed by the other device yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pending {
+    pub id: EndpointId,
+    pub name: String,
+    /// Which run of saves of this device the line belongs to (see [`Paired`]).
+    pub generation: u64,
+}
+
+/// Marks a pairing not confirmed yet in `paired-devices.txt`.
+const PENDING: &str = "pending:";
 
 impl Paired {
     pub fn load(dir: &Path) -> anyhow::Result<Self> {
@@ -136,24 +166,47 @@ impl Paired {
 
     /// Lines that do not parse are skipped (never trusted).
     fn parse(text: &str) -> Self {
-        let devices = text
-            .lines()
-            .filter_map(|line| {
-                let (id, name) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
-                Some(Device {
-                    id: id.parse().ok()?,
-                    name: name.trim().to_owned(),
-                })
+        fn device(line: &str) -> Option<Device> {
+            let (id, name) = line.split_once(' ').unwrap_or((line, ""));
+            Some(Device {
+                id: id.parse().ok()?,
+                name: name.trim().to_owned(),
             })
-            .collect();
-        Self { devices }
+        }
+        let mut list = Self::default();
+        for line in text.lines().map(str::trim) {
+            match line.strip_prefix(PENDING) {
+                Some(rest) => {
+                    let (generation, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+                    if let (Ok(generation), Some(d)) = (generation.parse(), device(rest.trim())) {
+                        list.pending.retain(|p| p.id != d.id);
+                        list.pending.push(Pending {
+                            id: d.id,
+                            name: d.name,
+                            generation,
+                        });
+                    }
+                }
+                None => {
+                    if let Some(d) = device(line) {
+                        list.devices.push(d);
+                    }
+                }
+            }
+        }
+        list
     }
 
     fn render(&self) -> String {
-        self.devices
+        let confirmed = self
+            .devices
             .iter()
-            .map(|d| format!("{} {}\n", d.id, d.name))
-            .collect()
+            .map(|d| format!("{} {}\n", d.id, d.name));
+        let pending = self
+            .pending
+            .iter()
+            .map(|p| format!("{PENDING}{} {} {}\n", p.generation, p.id, p.name));
+        confirmed.chain(pending).collect()
     }
 
     fn save(&self, dir: &Path) -> anyhow::Result<()> {
@@ -182,17 +235,95 @@ impl Paired {
         });
     }
 
-    /// Removes devices matching a code or a name (case-insensitive). Returns how many.
+    /// Removes devices matching a code or a name (case-insensitive), together
+    /// with a pairing of them still pending. Returns how many devices.
     pub fn remove(&mut self, code_or_name: &str) -> usize {
-        let before = self.devices.len();
-        self.devices.retain(|d| {
-            d.id.to_string() != code_or_name && !d.name.eq_ignore_ascii_case(code_or_name)
+        let matches = |d: &Device| {
+            d.id.to_string() == code_or_name || d.name.eq_ignore_ascii_case(code_or_name)
+        };
+        let mut gone: Vec<EndpointId> = Vec::new();
+        let pending = self.pending.iter().map(|p| Device {
+            id: p.id,
+            name: p.name.clone(),
         });
-        before - self.devices.len()
+        for d in self.devices.iter().cloned().chain(pending) {
+            if matches(&d) && !gone.contains(&d.id) {
+                gone.push(d.id);
+            }
+        }
+        self.devices.retain(|d| !gone.contains(&d.id));
+        self.pending.retain(|d| !gone.contains(&d.id));
+        gone.len()
     }
 
+    /// Paired and confirmed (a pending pairing does not count).
     pub fn contains(&self, id: &EndpointId) -> bool {
         self.devices.iter().any(|d| &d.id == id)
+    }
+
+    /// Trusted for sync: paired, confirmed, and no pairing of it in flight.
+    pub fn trusts(&self, id: &EndpointId) -> bool {
+        self.contains(id) && !self.is_pending(id)
+    }
+
+    /// A pairing of `id` waits for the other device's confirmation.
+    pub fn is_pending(&self, id: &EndpointId) -> bool {
+        self.pending.iter().any(|d| &d.id == id)
+    }
+
+    /// The generation of the pending pairing of `id`, if one is in flight.
+    pub fn pending_generation(&self, id: &EndpointId) -> Option<u64> {
+        self.pending
+            .iter()
+            .find(|p| &p.id == id)
+            .map(|p| p.generation)
+    }
+
+    /// Marks a pairing of `id` as in flight and returns its generation: the
+    /// one already pending (renamed to `name`), or `fresh` if none is. A
+    /// confirmed entry of it stays as it is until [`Paired::confirm`].
+    pub fn set_pending(&mut self, id: EndpointId, name: &str, fresh: u64) -> u64 {
+        let generation = self.pending_generation(&id).unwrap_or(fresh);
+        self.pending.retain(|p| p.id != id);
+        self.pending.push(Pending {
+            id,
+            name: name.to_owned(),
+            generation,
+        });
+        generation
+    }
+
+    /// Makes the pending pairing of `id` of `generation` a confirmed one under
+    /// `name`; `false` (nothing changed) if none of that generation is
+    /// pending, e.g. it was forgotten meanwhile (and maybe saved again since).
+    /// `still_open`: another attempt of the same generation is still in
+    /// flight, so the pending mark stays (untrusted until that one ends too).
+    pub fn confirm(
+        &mut self,
+        id: EndpointId,
+        name: &str,
+        generation: u64,
+        still_open: bool,
+    ) -> bool {
+        if self.pending_generation(&id) != Some(generation) {
+            return false;
+        }
+        self.add(id, name);
+        if !still_open {
+            self.pending.retain(|p| p.id != id);
+        }
+        true
+    }
+
+    /// Ends the pending pairing of `id` of `generation` (taken back); a
+    /// confirmed entry from before stays as it is. `false` if none of that
+    /// generation was pending.
+    pub fn drop_pending(&mut self, id: &EndpointId, generation: u64) -> bool {
+        if self.pending_generation(id) != Some(generation) {
+            return false;
+        }
+        self.pending.retain(|p| &p.id != id);
+        true
     }
 
     pub fn name(&self, id: &EndpointId) -> String {
@@ -324,8 +455,51 @@ mod tests {
 
     #[test]
     fn broken_lines_are_never_trusted() {
-        let p = Paired::parse("not-a-key Evil\n\n   \n");
-        assert!(p.devices.is_empty());
+        let p = Paired::parse(&format!(
+            "not-a-key Evil\n\n   \npending\npending junk x\npending:x {} y\npending:1 junk\n",
+            id(1)
+        ));
+        assert!(p.devices.is_empty() && p.pending.is_empty());
+    }
+
+    /// Sol, 2d.3 review: a pending pairing is never trusted, survives a round
+    /// trip (so an unrelated update keeps it), blocks a confirmed entry of the
+    /// same device, goes with a forget, and older versions skip its line.
+    #[test]
+    fn pending_pairings_are_kept_but_never_trusted() {
+        let mut p = Paired::default();
+        p.add(id(1), "Mac");
+        assert_eq!(p.set_pending(id(1), "New Mac", 7), 7); // re-pair in flight
+        assert_eq!(p.set_pending(id(2), "Phone", 8), 8); // first pairing in flight
+        assert_eq!(p.set_pending(id(2), "Phone", 9), 8, "joins the pending one");
+        let mut back = Paired::parse(&p.render());
+        assert!(back.contains(&id(1)) && !back.trusts(&id(1)));
+        assert_eq!(back.name(&id(1)), "Mac");
+        assert!(!back.contains(&id(2)) && !back.trusts(&id(2)));
+        assert!(back.is_pending(&id(2)));
+        assert_eq!(back.pending_generation(&id(2)), Some(8));
+        // What an older version keeps: the lines that start with a key.
+        let old: Vec<String> = p
+            .render()
+            .lines()
+            .filter(|l| l.split(' ').next().unwrap().parse::<EndpointId>().is_ok())
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(old, vec![format!("{} Mac", id(1))]);
+        assert!(!back.confirm(id(2), "Phone", 9, false), "other generation");
+        assert!(!back.drop_pending(&id(2), 9), "other generation");
+        assert!(back.confirm(id(2), "Phone", 8, false));
+        assert!(back.trusts(&id(2)));
+        assert!(
+            !back.confirm(id(2), "Phone", 8, false),
+            "nothing pending any more"
+        );
+        assert_eq!(
+            back.remove("new mac"),
+            1,
+            "a forget ends a pending pairing too"
+        );
+        assert!(!back.contains(&id(1)) && !back.is_pending(&id(1)));
     }
 
     #[test]

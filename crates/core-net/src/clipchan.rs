@@ -2,7 +2,7 @@
 //! carrying framed clipboard text in both directions.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use anyhow::{Context, anyhow, bail};
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
@@ -10,7 +10,9 @@ use iroh::{EndpointAddr, EndpointId};
 use tokio::time::timeout;
 
 use crate::frame;
-use crate::node::{CLOSE_OK, CLOSE_REFUSED, HANDSHAKE_TIMEOUT, IO_TIMEOUT, Node, Pending};
+use crate::node::{
+    Accepted, CLOSE_OK, CLOSE_REFUSED, HANDSHAKE_TIMEOUT, IO_TIMEOUT, Node, Pending,
+};
 
 /// Application protocol identifier for clipboard sync.
 /// `/1`: every clip carries a kind tag (normal text or password).
@@ -48,23 +50,69 @@ pub struct ClipTx {
     send: SendStream,
     /// Set by the receiving half when the peer says it accepts passwords.
     peer_accepts: Arc<AtomicU8>,
+    /// The peer refused us as not paired (kept: our own close replaces the
+    /// connection's close reason).
+    refused: Arc<AtomicBool>,
 }
 
 /// A handle to a clip connection, kept to learn how it ended.
 #[derive(Clone)]
 pub struct ClipLink {
     conn: Connection,
+    peer_accepts: Arc<AtomicU8>,
+    refused: Arc<AtomicBool>,
 }
 
 impl ClipLink {
-    /// True if the other device closed the connection because we are not paired.
-    pub fn was_refused(&self) -> bool {
-        matches!(
-            self.conn.close_reason(),
-            Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
-                if c.error_code == VarInt::from_u32(CLOSE_REFUSED)
-        )
+    /// True once the other device has said anything about passwords - i.e. it
+    /// really runs a session with us (and did not merely let the connection in).
+    pub fn answered(&self) -> bool {
+        self.peer_accepts.load(Ordering::SeqCst) != PEER_UNKNOWN
     }
+
+    /// What the other device said about passwords: `None` until it answered,
+    /// then whether it accepts them (follows its live announcements).
+    pub fn peer_passwords(&self) -> Option<bool> {
+        match self.peer_accepts.load(Ordering::SeqCst) {
+            PEER_YES => Some(true),
+            PEER_NO => Some(false),
+            _ => None,
+        }
+    }
+
+    /// True if the other device closed the connection because we are not
+    /// paired. Also after [`ClipTx::close`]: closing it ourselves afterwards
+    /// does not hide the refusal.
+    pub fn was_refused(&self) -> bool {
+        self.refused.load(Ordering::SeqCst) || closed_as_refused(&self.conn)
+    }
+}
+
+fn closed_as_refused(conn: &Connection) -> bool {
+    matches!(
+        conn.close_reason(),
+        Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
+            if c.error_code == VarInt::from_u32(CLOSE_REFUSED)
+    )
+}
+
+/// A dial was refused because the other device does not know us any more
+/// (it forgot this device): the two must pair again. See [`is_refusal`].
+#[derive(Debug)]
+pub struct RefusedByPeer;
+
+impl std::fmt::Display for RefusedByPeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the other device refused us as not paired")
+    }
+}
+
+impl std::error::Error for RefusedByPeer {}
+
+/// True if `e` (from [`Node::connect_clip`]) says the other device refused us
+/// as not paired, as opposed to being unreachable or busy.
+pub fn is_refusal(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<RefusedByPeer>().is_some()
 }
 
 /// Receiving half of a clip channel.
@@ -86,11 +134,20 @@ impl Node {
                 .connect(addr, CLIP_ALPN)
                 .await
                 .context("could not connect to peer")?;
-            let (mut send, recv) = conn.open_bi().await.context("could not open stream")?;
-            send.write_all(&frame::encode(HELLO)?)
-                .await
-                .context("could not greet peer")?;
-            anyhow::Ok(halves(conn, send, recv))
+            let greet = async {
+                let (mut send, recv) = conn.open_bi().await.context("could not open stream")?;
+                send.write_all(&frame::encode(HELLO)?)
+                    .await
+                    .context("could not greet peer")?;
+                anyhow::Ok((send, recv))
+            };
+            match greet.await {
+                Ok((send, recv)) => Ok(halves(conn, send, recv)),
+                // Refused while we were still greeting: say so, so the caller
+                // counts it like a refusal during the session.
+                Err(_) if closed_as_refused(&conn) => Err(anyhow::Error::new(RefusedByPeer)),
+                Err(e) => Err(e),
+            }
         })
         .await
         .map_err(|_| anyhow!("connecting timed out after {HANDSHAKE_TIMEOUT:?}"))?
@@ -111,6 +168,22 @@ impl Pending {
     ) -> anyhow::Result<(ClipTx, ClipRx)> {
         timeout(HANDSHAKE_TIMEOUT, async {
             let conn = self.incoming.await.context("incoming connection failed")?;
+            Accepted { conn }.clip_channel_from(allow).await
+        })
+        .await
+        .map_err(|_| anyhow!("handshake timed out after {HANDSHAKE_TIMEOUT:?}"))?
+    }
+}
+
+impl Accepted {
+    /// Like [`Pending::clip_channel_from`], for a connection whose handshake is
+    /// already done (bounded: the greeting must arrive in time).
+    pub async fn clip_channel_from(
+        self,
+        allow: impl Fn(&EndpointId) -> bool,
+    ) -> anyhow::Result<(ClipTx, ClipRx)> {
+        let conn = self.conn;
+        timeout(HANDSHAKE_TIMEOUT, async {
             if conn.alpn() != CLIP_ALPN {
                 bail!("peer did not ask for clipboard sync");
             }
@@ -146,6 +219,8 @@ impl ClipTx {
     pub fn link(&self) -> ClipLink {
         ClipLink {
             conn: self.conn.clone(),
+            peer_accepts: self.peer_accepts.clone(),
+            refused: self.refused.clone(),
         }
     }
 
@@ -192,6 +267,9 @@ impl ClipTx {
 
     /// Ends the channel and the connection.
     pub fn close(mut self) {
+        if closed_as_refused(&self.conn) {
+            self.refused.store(true, Ordering::SeqCst);
+        }
         let _ = self.send.finish();
         self.conn.close(VarInt::from_u32(CLOSE_OK), b"bye");
     }
@@ -223,6 +301,7 @@ fn halves(conn: Connection, send: SendStream, recv: RecvStream) -> (ClipTx, Clip
             conn,
             send,
             peer_accepts: peer_accepts.clone(),
+            refused: Arc::new(AtomicBool::new(false)),
         },
         ClipRx { recv, peer_accepts },
     )
