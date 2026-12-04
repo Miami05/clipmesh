@@ -478,7 +478,7 @@ async fn send_now(
 }
 
 /// A new copy marked sensitive: sent as a password only if passwords are on and
-/// the peer accepts them; otherwise recorded as seen, so it is never sent later.
+/// the peer accepts them; otherwise recorded as handled (a re-copy tries again).
 /// While the peer has not answered yet (first moments of a session) it is left
 /// unrecorded, so it goes out on a later tick once the answer is there.
 async fn sensitive_copy(
