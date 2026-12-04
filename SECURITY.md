@@ -38,6 +38,11 @@ logout, sleep, and when the session ends.
 
 ## What clipmesh does not protect against (v0.1)
 
+- **Passwords it does not recognise.** Only a copy marked as a password, or (on macOS) made in
+  one of the apps listed above, counts as one. The password managers built into **Edge, Chrome,
+  Firefox and Safari**, and websites, do not mark their copies, so such a password is synced as
+  normal text, even with *Also sync passwords* off, and it is not cleared after 30 seconds. Pause
+  sync before copying one. (Seen in testing with Edge on Windows; detection is planned.)
 - **Anyone or anything already on your computer.** Malware or another program running as you can
   read the clipboard and the clipmesh config folder, as on any computer without clipmesh. On
   Windows, the config folder (`%APPDATA%\clipmesh`) keeps the default permissions of your user

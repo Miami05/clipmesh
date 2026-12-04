@@ -47,8 +47,15 @@ The menu shows each paired device (connected, nearby or not nearby), and has:
   clears them after 30 seconds, and also on Quit, logout and sleep.
 - **Start at login** and **Quit**.
 
+> **Important: browser passwords are not recognised yet.** A password copied from the password
+> manager of **Edge, Chrome, Firefox or Safari**, or from a website, looks like normal text to
+> clipmesh and is synced like any other copy, even with *Also sync passwords* off. Click
+> **Pause** before copying such a password. Automatic detection is planned for the next version.
+
 ## Limits of v0.1
 
+- Passwords copied from a browser's password manager or a website are **not** recognised as
+  passwords (see above): pause sync first.
 - One other computer at a time.
 - Text only: no images or files yet.
 - iPhone only through a Mac (Apple's Universal Clipboard). No iPhone, Android or Linux app yet.
