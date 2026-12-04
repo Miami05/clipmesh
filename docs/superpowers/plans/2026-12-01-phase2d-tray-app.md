@@ -190,6 +190,10 @@
       - `LoopGuard::seed` keeps a received clip marked as received across a pause.
       - The pending double-look compares text **and** token, so a newer copy of the same text whose marker comes late starts the check over.
       - Test `a_clip_whose_token_moves_while_read_at_start_is_not_sent` (mutation-checked) and unit test `a_seed_keeps_a_received_clip_marked_as_received`.
+      - Fable recheck of ba08389, fixed:
+        - **A password is never downgraded.** `LoopGuard::handled_secret` remembers the last text sent or held back as a password, and `observe` treats that text as sensitive again, even if a rewrite lost the marker or another app was in front on macOS. Test `the_same_password_copied_again_is_sent_again` (now re-copied without the marker; it must arrive marked; mutation-checked).
+        - A held-back or skipped password is re-armed, so copying it again once the peer accepts passwords sends it. Test `a_held_back_password_goes_out_when_copied_again_after_the_peer_agrees` (mutation-checked).
+        - Accepted: the guard is per session, so after a reconnect a password still on the clipboard is seeded, and the user copies it again to send it.
       - Accepted: a token move on the *sender* after a real send (a clipboard manager, a late format write) sends the same text once more. For a password, that renews the receiver's 30 s.
     - Tests: `copying_the_same_text_again_counts_as_new`, `a_received_clip_is_not_sent_back_when_the_token_moves` and `the_same_password_copied_again_is_sent_again`. The last one fails without the fix (mutation-checked).
   - Not explained: the first password copy after enabling the setting did not arrive, and nothing was logged then because the tray had no log yet. After the tray restarted it worked every time. Likely the same re-copy cause (the same test password copied earlier in the session). To watch.

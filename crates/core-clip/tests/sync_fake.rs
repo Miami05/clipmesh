@@ -274,11 +274,18 @@ async fn the_same_password_copied_again_is_sent_again() -> anyhow::Result<()> {
     // Cleared on B; A still holds it, and it is not resent on its own.
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(clip_b.clone().get_text()?, None);
-    // The user copies the same password again on A: it goes out again.
+    // The same password lands on A again, this time WITHOUT the marker (an app
+    // rewrote it, or on macOS another app was in front): it goes out again,
+    // and still as a password.
+    clip_a.set_sensitive(false);
     clip_a.clone().set_text("hunter2")?;
     assert!(
         wait_for(&mut clip_b.clone(), "hunter2").await,
         "copying the same text again must send it again"
+    );
+    assert!(
+        clip_b.clone().is_sensitive(),
+        "a text sent as a password must never be resent as plain text"
     );
 
     for t in tasks {
@@ -382,6 +389,39 @@ async fn receiver_without_opt_in_never_gets_passwords() -> anyhow::Result<()> {
     clip_a.set_sensitive(false);
     clip_a.clone().set_text("x")?;
     assert!(wait_for(&mut clip_b.clone(), "x").await);
+
+    for t in tasks {
+        t.abort();
+    }
+    node_a.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_back_password_goes_out_when_copied_again_after_the_peer_agrees()
+-> anyhow::Result<()> {
+    let clip_a = MemClipboard::default();
+    let clip_b = MemClipboard::default();
+    let on = Control {
+        passwords: true,
+        ..Control::default()
+    };
+    let (tasks, node_a, _a_ctl, b_ctl) =
+        pair_live(clip_a.clone(), clip_b.clone(), on, Control::default()).await?;
+
+    clip_a.set_sensitive(true);
+    clip_a.clone().set_text("held-pw")?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(clip_b.clone().get_text()?, None, "B has passwords off");
+    // B turns passwords on; the user copies the same password again on A.
+    b_ctl.send_modify(|c| c.passwords = true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    clip_a.clone().set_text("held-pw")?;
+    assert!(
+        wait_for(&mut clip_b.clone(), "held-pw").await,
+        "copying it again must try again once B accepts passwords"
+    );
+    assert!(clip_b.clone().is_sensitive());
 
     for t in tasks {
         t.abort();
