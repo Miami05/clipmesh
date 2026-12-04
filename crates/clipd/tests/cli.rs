@@ -11,7 +11,7 @@ fn clipd(args: &[&str]) -> std::process::Output {
 fn version_flag_prints_version() {
     let out = clipd(&["--version"]);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "clipd 0.0.1\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "clipd 0.1.0\n");
 }
 
 #[test]
