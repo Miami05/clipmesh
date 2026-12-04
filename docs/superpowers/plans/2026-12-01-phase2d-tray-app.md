@@ -174,6 +174,18 @@
   - Tray settings vs. sleep/wake: `Lifecycle::with_engine` applies Pause / passwords and records the choice as one step under the transition lock, and the start options are read inside the start's transition. With no engine (asleep), Pause and an "off" are remembered for the next start. A menu click during a sleep stop waits for it (up to 2 s). Tests `a_setting_change_waits_for_a_transition`, `settings_changed_around_a_restart_hold_in_the_new_engine`.
   - A live session now ends when its peer is no longer *trusted* (`trusts()`, as for new connections), so a pending re-pair line or one left by a failed rollback stops the sync within about 1 s. Test `a_session_ends_when_its_peer_gets_a_pending_line`. Consequence: re-pairing the connected device pauses its sync until the pairing is kept.
   - Show code: one request at a time, requests and Cancel are numbered, and only the newest reply is shown. A reply that arrives after a Cancel cancels that code again. Test `apps/tray/tests/ui/show_code.js` (the real `app.js` in node with a stand-in DOM), run by `cargo test` through `tests/ui.rs` (skipped without node locally, required on CI).
+- **Owner live test (2026-12-04, Windows ↔ Mac, release builds):**
+  - Passed:
+    - the menu bar and tray show green / "connected";
+    - copies go both ways, up to 99,999 characters Mac → Windows and 888,921 Windows → Mac;
+    - Pause holds both ways, and a copy made while paused stays home after resuming;
+    - a Mac Passwords copy arrives on Windows with all three markers and is cleared after 30 s;
+    - Quit clears it at once.
+  - Found: copying the **same** text again was never sent again, because LoopGuard compared text only. This broke a password re-copy after the other side had cleared it.
+    - Fix: `LoopGuard` also tracks the clipboard change token (`sync_token` on every look, `set_token` after the seed, reseed and every received write). A moved token with the same text counts as a new copy, but only for a local copy: a clip received from a peer is never sent back. Reseed after a pause starts fresh, so a re-copy made while paused stays home.
+    - `MemClipboard` now has a change token.
+    - Tests: `copying_the_same_text_again_counts_as_new`, `a_received_clip_is_not_sent_back_when_the_token_moves` and `the_same_password_copied_again_is_sent_again`. The last one fails without the fix (mutation-checked).
+  - Not explained: the first password copy after enabling the setting did not arrive, and nothing was logged then because the tray had no log yet. After the tray restarted it worked every time. Likely the same re-copy cause (the same test password copied earlier in the session). To watch.
 - **Not done / known:**
   - "Pair again" reaches only the device that dials, which is the one with the smaller key. If that device forgets the other one, it stops dialling, and the forgotten device (the listener) never gets a connection to be refused on. It keeps showing the device as paired, not nearby or nearby, until it is forgotten or paired again there too. Not cheap to fix: the listener would have to dial as well, which breaks the one-dialler rule.
   - After a peer dies uncleanly (power cut, sleep without our close), its session counts as live until the connection times out (QUIC idle timeout / IO timeout). Fable saw about 60 s of "connected", and the peer is told "busy" if it comes back sooner.

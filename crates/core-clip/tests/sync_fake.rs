@@ -256,6 +256,39 @@ async fn password_moves_when_both_opt_in_and_is_cleared() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
+async fn the_same_password_copied_again_is_sent_again() -> anyhow::Result<()> {
+    let clip_a = MemClipboard::default();
+    let clip_b = MemClipboard::default();
+    let (tasks, node_a) = pair_up(
+        clip_a.clone(),
+        clip_b.clone(),
+        true,
+        true,
+        Duration::from_millis(500),
+    )
+    .await?;
+
+    clip_a.set_sensitive(true);
+    clip_a.clone().set_text("hunter2")?;
+    assert!(wait_for(&mut clip_b.clone(), "hunter2").await);
+    // Cleared on B; A still holds it, and it is not resent on its own.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(clip_b.clone().get_text()?, None);
+    // The user copies the same password again on A: it goes out again.
+    clip_a.clone().set_text("hunter2")?;
+    assert!(
+        wait_for(&mut clip_b.clone(), "hunter2").await,
+        "copying the same text again must send it again"
+    );
+
+    for t in tasks {
+        t.abort();
+    }
+    node_a.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn receiver_without_opt_in_never_gets_passwords() -> anyhow::Result<()> {
     // B said "no passwords", so A refuses to send it (the receiver's own check
     // is a second line of defence that this test does not reach).

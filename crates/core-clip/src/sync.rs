@@ -144,8 +144,10 @@ pub async fn run_sync_events<C: Clipboard>(
     });
 
     let mut guard = LoopGuard::default();
+    let token = clip.change_token();
     if let Ok(Some(current)) = clip.get_text() {
         guard.local_change(&current); // mark as seen, do not send
+        guard.set_token(token);
     }
     let mut pending: Option<String> = None;
     let mut secret: Option<Secret> = None;
@@ -255,6 +257,7 @@ pub async fn run_sync_events<C: Clipboard>(
                                 _ => peer.text.clone(),
                             };
                             guard.applied_remote(&landed);
+                            guard.set_token(clip.change_token());
                             secret = Some(Secret {
                                 until: Instant::now(),
                                 hash: blake3::hash(landed.as_bytes()),
@@ -267,6 +270,8 @@ pub async fn run_sync_events<C: Clipboard>(
                     let readback = clip.get_text().ok().flatten();
                     let now = readback.as_deref().unwrap_or(&peer.text);
                     guard.applied_remote(now);
+                    let token = clip.change_token();
+                    guard.set_token(token);
                     secret = peer.sensitive.then(|| Secret {
                         until: Instant::now() + opts.secret_ttl,
                         hash: blake3::hash(now.as_bytes()),
@@ -308,9 +313,13 @@ pub async fn run_sync_events<C: Clipboard>(
 /// Records what is on the clipboard now as already seen (after a pause).
 /// False if the clipboard could not be read: try again later, send nothing.
 fn reseed<C: Clipboard>(clip: &mut C, guard: &mut LoopGuard) -> bool {
+    let token = clip.change_token();
     match clip.get_text() {
         Ok(Some(current)) => {
+            // Also a re-copy of the last text made while paused stays here.
+            guard.reset();
             guard.local_change(&current);
+            guard.set_token(token);
             true
         }
         Ok(None) => {
@@ -431,6 +440,8 @@ fn observe<C: Clipboard>(clip: &mut C, guard: &mut LoopGuard) -> Seen {
     if token_before != clip.change_token() {
         return Seen::Nothing; // changed while reading: look again later
     }
+    // The same text copied again counts as a new copy.
+    guard.sync_token(&text, token_before);
     if sensitive_before || sensitive_after {
         Seen::Sensitive(text)
     } else {
