@@ -251,7 +251,7 @@
   - A real password copied from Edge's password manager on Windows reached the Mac with passwords **off** on Windows.
   - The clip had no marker formats (only UnicodeText/Text), so it counted as normal text; it was also not cleared after 30 s.
   - For v0.1 this is documented prominently (README warning box, SECURITY.md, release notes): Pause before copying one.
-- **Not seen yet:** the macOS "Password not sent" notification. Windows was off and the Mac on, a Passwords copy stayed home (correct), but no notification appeared. The owner is checking whether the menu shows the notice and the macOS notification permission. To investigate.
+- The **macOS "Password not sent" notification appears** (Mac on, Windows off, after the owner allowed clipmesh notifications). An earlier "no notification" happened because passwords were off on the Mac, so there was nothing to warn about.
 
 ## Next after v0.1 — 2f: browser passwords (owner, 2026-12-04)
 
