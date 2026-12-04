@@ -26,6 +26,8 @@
     "active": true,
     "targets": ["nsis", "dmg"],
     "category": "Utility",
+    "publisher": "Miami05",
+    "homepage": "https://github.com/Miami05/clipmesh",
     "shortDescription": "Clipboard sync between your computers",
     "longDescription": "Open-source, end-to-end encrypted clipboard sync between Windows and macOS. No accounts, no cloud.",
     "copyright": "Miami05 and contributors, MIT OR Apache-2.0",
