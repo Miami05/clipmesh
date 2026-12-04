@@ -122,13 +122,14 @@ impl Clipboard for MemClipboard {
 ///
 /// With the clipboard's change token, copying the same text *again* counts as a
 /// new copy (the other device may have replaced or cleared it meanwhile), but
-/// only for a local copy: a clip received from a peer is never sent back, even
-/// if the token moves later.
+/// only for a text this device really sent: a clip received from a peer is never
+/// sent back, and one that was only seeded (there at start, or copied while
+/// paused) never leaves because some app rewrote the clipboard.
 #[derive(Default)]
 pub struct LoopGuard {
     last: Option<blake3::Hash>,
-    /// The last clip came from a peer.
-    remote: bool,
+    /// `last` was sent by this device, so copying it again sends it again.
+    sent: bool,
     /// The clipboard's change token when `last` was last confirmed.
     token: Option<u64>,
 }
@@ -145,8 +146,26 @@ impl LoopGuard {
             return false;
         }
         self.last = Some(h);
-        self.remote = false;
+        self.sent = false;
         true
+    }
+
+    /// Records `text` as sent to the peer (see [`LoopGuard::sync_token`]).
+    pub fn sent(&mut self, text: &str) {
+        self.local_change(text);
+        self.sent = !text.is_empty();
+    }
+
+    /// Marks what is on the clipboard now as seen without sending it (at start
+    /// and after a pause), with its change token. A clip received from a peer
+    /// keeps that mark, so it is never sent back.
+    pub fn seed(&mut self, text: &str, token: Option<u64>) {
+        let h = blake3::hash(text.as_bytes());
+        if self.last != Some(h) {
+            self.last = (!text.is_empty()).then_some(h);
+            self.sent = false;
+        }
+        self.token = token;
     }
 
     /// Records the clipboard's change token for what is on it now (after a write
@@ -158,13 +177,13 @@ impl LoopGuard {
     }
 
     /// Call on every look at the clipboard with its text and change token. If the
-    /// user copied the same text as the last local copy again (the token moved),
-    /// it counts as new.
+    /// user copied the text this device last sent again (the token moved), it
+    /// counts as new.
     pub fn sync_token(&mut self, text: &str, token: Option<u64>) {
         let Some(t) = token else { return };
         if let Some(old) = self.token
             && old != t
-            && !self.remote
+            && self.sent
             && self.last == Some(blake3::hash(text.as_bytes()))
         {
             self.last = None;
@@ -181,14 +200,15 @@ impl LoopGuard {
     /// with what the clipboard now actually holds (it may differ from what was sent).
     pub fn applied_remote(&mut self, text: &str) {
         self.last = Some(blake3::hash(text.as_bytes()));
-        self.remote = true;
+        self.sent = false;
     }
 
     /// Call when the clipboard is seen empty or holding non-text, so that copying the
     /// same text again later counts as a new copy.
     pub fn reset(&mut self) {
         self.last = None;
-        self.remote = false;
+        self.sent = false;
+        self.token = None;
     }
 }
 
@@ -235,16 +255,18 @@ mod tests {
     fn copying_the_same_text_again_counts_as_new() {
         let mut g = LoopGuard::default();
         g.sync_token("a", Some(1));
-        assert!(g.local_change("a"));
+        assert!(g.is_new("a"));
+        g.sent("a");
         // Same look again: nothing new.
         g.sync_token("a", Some(1));
         assert!(!g.is_new("a"));
         // Copied again: the token moved.
         g.sync_token("a", Some(2));
-        assert!(g.local_change("a"));
+        assert!(g.is_new("a"));
+        g.sent("a");
         // Without a token, only the text counts.
         g.sync_token("a", None);
-        assert!(!g.local_change("a"));
+        assert!(!g.is_new("a"));
     }
 
     #[test]
@@ -254,6 +276,30 @@ mod tests {
         g.set_token(Some(5));
         g.sync_token("from peer", Some(6));
         assert!(!g.local_change("from peer"));
+    }
+
+    #[test]
+    fn a_seed_keeps_a_received_clip_marked_as_received() {
+        let mut g = LoopGuard::default();
+        g.applied_remote("from peer");
+        g.set_token(Some(1));
+        // Resume after a pause: the received clip is still on the clipboard.
+        g.seed("from peer", Some(1));
+        g.sync_token("from peer", Some(2));
+        assert!(!g.local_change("from peer"), "never sent back");
+        // A seeded text (there at start, or copied while paused) never leaves
+        // because the token moved; once really sent, a re-copy goes out again.
+        let mut g = LoopGuard::default();
+        g.seed("mine", Some(1));
+        g.sync_token("mine", Some(2));
+        assert!(
+            !g.is_new("mine"),
+            "an app rewrote it, nobody copied it to send"
+        );
+        g.sent("other");
+        g.sync_token("other", Some(3));
+        g.sync_token("other", Some(4));
+        assert!(g.is_new("other"));
     }
 
     #[test]
