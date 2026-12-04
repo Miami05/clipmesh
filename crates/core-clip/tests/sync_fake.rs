@@ -288,6 +288,73 @@ async fn the_same_password_copied_again_is_sent_again() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A clipboard whose change token moves while it is read, a few times (Windows
+/// delayed rendering does this).
+#[derive(Clone, Default)]
+struct Rendering {
+    mem: MemClipboard,
+    moves_left: Arc<AtomicUsize>,
+}
+
+impl Clipboard for Rendering {
+    fn get_text(&mut self) -> anyhow::Result<Option<String>> {
+        let text = self.mem.get_text()?;
+        if self.moves_left.load(Ordering::SeqCst) > 0 {
+            self.moves_left.fetch_sub(1, Ordering::SeqCst);
+            if let Some(t) = &text {
+                self.mem.set_text(t)?; // same text, token moves
+            }
+        }
+        Ok(text)
+    }
+    fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
+        self.mem.set_text(text)
+    }
+    fn change_token(&mut self) -> Option<u64> {
+        self.mem.change_token()
+    }
+}
+
+#[tokio::test]
+async fn a_clip_whose_token_moves_while_read_at_start_is_not_sent() -> anyhow::Result<()> {
+    let poll = Duration::from_millis(50);
+    let node_b = Node::bind(false).await?;
+    let node_a = Node::bind(false).await?;
+    let addr = node_b.addr();
+    let clip_a = Rendering::default();
+    clip_a.mem.clone().set_text("already-here")?;
+    clip_a.moves_left.store(2, Ordering::SeqCst);
+    let clip_b = MemClipboard::default();
+
+    let b_clip = clip_b.clone();
+    let b_task = tokio::spawn(async move {
+        let pending = node_b.accept().await.expect("endpoint is open");
+        let (tx, rx) = pending.clip_channel().await?;
+        run_sync(b_clip, tx, rx, poll).await
+    });
+    let (tx, rx) = node_a.connect_clip(addr).await?;
+    let a_task = tokio::spawn(run_sync(clip_a.clone(), tx, rx, poll));
+
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        clip_b.clone().get_text()?,
+        None,
+        "what was on the clipboard at start must not be sent"
+    );
+    // An app rewrites the same text (the token moves): still not sent.
+    clip_a.mem.clone().set_text("already-here")?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(clip_b.clone().get_text()?, None, "a rewrite is not a copy");
+    // A real copy afterwards still goes out.
+    clip_a.mem.clone().set_text("new")?;
+    assert!(wait_for(&mut clip_b.clone(), "new").await);
+
+    a_task.abort();
+    b_task.abort();
+    node_a.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn receiver_without_opt_in_never_gets_passwords() -> anyhow::Result<()> {
     // B said "no passwords", so A refuses to send it (the receiver's own check

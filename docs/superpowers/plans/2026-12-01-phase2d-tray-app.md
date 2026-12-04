@@ -184,6 +184,13 @@
   - Found: copying the **same** text again was never sent again, because LoopGuard compared text only. This broke a password re-copy after the other side had cleared it.
     - Fix: `LoopGuard` also tracks the clipboard change token (`sync_token` on every look, `set_token` after the seed, reseed and every received write). A moved token with the same text counts as a new copy, but only for a local copy: a clip received from a peer is never sent back. Reseed after a pause starts fresh, so a re-copy made while paused stays home.
     - `MemClipboard` now has a change token.
+    - Codex/Fable review of 7ace2ea, fixed:
+      - Re-copies are re-armed only for a text this device really **sent** (`LoopGuard::sent`, set in `send_now`). A received clip, and one that was only seeded (there at start, or copied while paused), never leaves because an app rewrote the clipboard. Office does that on exit, for example.
+      - Seed and reseed read the token before and after the text and must match; otherwise sending waits until they do (`resync`, now also at start).
+      - `LoopGuard::seed` keeps a received clip marked as received across a pause.
+      - The pending double-look compares text **and** token, so a newer copy of the same text whose marker comes late starts the check over.
+      - Test `a_clip_whose_token_moves_while_read_at_start_is_not_sent` (mutation-checked) and unit test `a_seed_keeps_a_received_clip_marked_as_received`.
+      - Accepted: a token move on the *sender* after a real send (a clipboard manager, a late format write) sends the same text once more. For a password, that renews the receiver's 30 s.
     - Tests: `copying_the_same_text_again_counts_as_new`, `a_received_clip_is_not_sent_back_when_the_token_moves` and `the_same_password_copied_again_is_sent_again`. The last one fails without the fix (mutation-checked).
   - Not explained: the first password copy after enabling the setting did not arrive, and nothing was logged then because the tray had no log yet. After the tray restarted it worked every time. Likely the same re-copy cause (the same test password copied earlier in the session). To watch.
 - **Not done / known:**

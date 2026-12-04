@@ -144,12 +144,10 @@ pub async fn run_sync_events<C: Clipboard>(
     });
 
     let mut guard = LoopGuard::default();
-    let token = clip.change_token();
-    if let Ok(Some(current)) = clip.get_text() {
-        guard.local_change(&current); // mark as seen, do not send
-        guard.set_token(token);
-    }
-    let mut pending: Option<String> = None;
+    // What is on the clipboard now is marked as seen, never sent. If it cannot be
+    // read cleanly yet, nothing is sent until it can (same as after a resume).
+    let seeded = reseed(&mut clip, &mut guard);
+    let mut pending: Option<(String, Option<u64>)> = None;
     let mut secret: Option<Secret> = None;
     let mut tick = tokio::time::interval(opts.poll);
     // After sleep/wake, do not fire a burst of missed ticks.
@@ -170,7 +168,7 @@ pub async fn run_sync_events<C: Clipboard>(
     };
     // After a resume, sending waits until the clipboard could be read once, so a
     // copy made while paused is never taken for a new one.
-    let mut resync = false;
+    let mut resync = !seeded;
 
     let result = loop {
         let wipe_at = secret.as_ref().map(|s| s.until);
@@ -312,14 +310,19 @@ pub async fn run_sync_events<C: Clipboard>(
 
 /// Records what is on the clipboard now as already seen (after a pause).
 /// False if the clipboard could not be read: try again later, send nothing.
+/// The change token is read before and after the text and must match, so the
+/// text is paired with the right token (on Windows, reading delayed-rendered
+/// data may move it).
 fn reseed<C: Clipboard>(clip: &mut C, guard: &mut LoopGuard) -> bool {
     let token = clip.change_token();
     match clip.get_text() {
         Ok(Some(current)) => {
-            // Also a re-copy of the last text made while paused stays here.
-            guard.reset();
-            guard.local_change(&current);
-            guard.set_token(token);
+            if clip.change_token() != token {
+                return false; // changed while reading: try again later
+            }
+            // A clip received from the peer stays marked as received, and a
+            // re-copy of the last text made while paused stays here.
+            guard.seed(&current, token);
             true
         }
         Ok(None) => {
@@ -416,8 +419,8 @@ enum Seen {
     Nothing,
     /// Text marked sensitive by a password manager.
     Sensitive(String),
-    /// Text with no sensitive marker.
-    Clean(String),
+    /// Text with no sensitive marker, and the change token it was read with.
+    Clean(String, Option<u64>),
 }
 
 /// One consistent look at the clipboard. Markers are checked before AND after
@@ -445,7 +448,7 @@ fn observe<C: Clipboard>(clip: &mut C, guard: &mut LoopGuard) -> Seen {
     if sensitive_before || sensitive_after {
         Seen::Sensitive(text)
     } else {
-        Seen::Clean(text)
+        Seen::Clean(text, token_before)
     }
 }
 
@@ -459,11 +462,12 @@ async fn send_now(
     if out.hold() {
         return Ok(()); // paused meanwhile: not sent, and not marked seen either
     }
-    guard.local_change(text);
     if text.len() > MAX_CLIP {
+        guard.local_change(text);
         eprintln!("skipped a clip larger than 1 MiB");
         return Ok(());
     }
+    guard.sent(text);
     out.tx.send_clip(text, sensitive).await
 }
 
@@ -508,7 +512,7 @@ async fn sensitive_copy(
 async fn send_local_change<C: Clipboard>(
     clip: &mut C,
     guard: &mut LoopGuard,
-    pending: &mut Option<String>,
+    pending: &mut Option<(String, Option<u64>)>,
     out: &mut Outbox<'_>,
     flush: bool,
 ) -> anyhow::Result<()> {
@@ -518,25 +522,33 @@ async fn send_local_change<C: Clipboard>(
             *pending = None;
             sensitive_copy(&text, guard, out).await
         }
-        Seen::Clean(text) if !guard.is_new(&text) => {
+        Seen::Clean(text, _) if !guard.is_new(&text) => {
             *pending = None;
             Ok(())
         }
-        Seen::Clean(text) if pending.as_deref() == Some(text.as_str()) => {
+        // The same copy (text AND token) seen clean twice: send it. A newer copy
+        // of the same text starts the check over (its marker may still come).
+        Seen::Clean(text, token)
+            if pending
+                .as_ref()
+                .is_some_and(|(t, k)| *t == text && *k == token) =>
+        {
             *pending = None;
             send_now(&text, false, guard, out).await
         }
-        Seen::Clean(text) if flush => {
+        Seen::Clean(text, token) if flush => {
             tokio::time::sleep(Duration::from_millis(30)).await;
             *pending = None;
             match observe(clip, guard) {
-                Seen::Clean(again) if again == text => send_now(&text, false, guard, out).await,
+                Seen::Clean(again, again_token) if again == text && again_token == token => {
+                    send_now(&text, false, guard, out).await
+                }
                 Seen::Sensitive(again) => sensitive_copy(&again, guard, out).await,
                 _ => Ok(()),
             }
         }
-        Seen::Clean(text) => {
-            *pending = Some(text); // confirm on the next tick
+        Seen::Clean(text, token) => {
+            *pending = Some((text, token)); // confirm on the next tick
             Ok(())
         }
     }
