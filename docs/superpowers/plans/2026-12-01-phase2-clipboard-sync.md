@@ -8,7 +8,7 @@
 - **2a — Sync core:** `core-clip` (clip model, loop guard, `Clipboard` trait + fake) and a two-way clip channel in `core-net`. Real clipboard via `arboard`. CLI: `clipd sync` / `clipd sync <code>`.
 - **2b — Privacy filter:** skip concealed/transient clips (macOS pasteboard types, Windows clipboard formats) before anything is sent.
 - **2c — Pairing:** persistent device key + 6-digit pairing code (SPAKE2) → trusted-peer list; unknown peers are refused. Replaces the long connection code.
-- **2d — Tray app + v0.1:** Tauri tray/menu-bar app around the daemon, start at login, signed builds from CI, GitHub release.
+- **2d — Tray app + v0.1:** Tauri tray/menu-bar app around the daemon, start at login, unsigned installers built by CI (`release.yml`), GitHub release. Built; see `2026-12-01-phase2d-tray-app.md`.
 
 **Tech Stack:** iroh 1.5, tokio, arboard (clipboard), objc2-app-kit (macOS types), windows-sys (Windows formats), spake2 + blake3 (pairing), directories (config dir), Tauri 2 (2d).
 
@@ -114,7 +114,9 @@ Linux (`x-kde-passwordManagerHint`) comes with Phase 8.
 
 - Fable re-check: READY. Fixed: a failed secret write clears the half-written password (else it could be sent back as plain text). Known: only Ctrl+C runs the exit wipe; closing the terminal leaves it (the 2d app's Quit must wipe).
 
-## Slice 2d — Tray app + v0.1 (to plan next)
+## Slice 2d — Tray app + v0.1 (built 2026-12-04)
+
+Built in 2d.1–2d.4, and tested end to end on Windows and the Mac with the installed apps. The detailed plan and results are in `2026-12-01-phase2d-tray-app.md`. v0.1.0 ships unsigned, and the README gives the install steps. The original requirements follow.
 
 Owner requirements (2026-12-01): the app **finds devices around it by itself**. Paired devices connect automatically. New ones on the same network appear with a **Pair** button, and the 6-digit code is still confirmed once. Every device shows its status: **connected / not nearby / nearby (not paired)**. Optionally notify "Mac connected/lost".
 

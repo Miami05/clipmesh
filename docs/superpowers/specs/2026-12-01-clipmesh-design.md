@@ -1,7 +1,7 @@
 # clipmesh — Design
 
 *Working name; can be renamed before going public.*
-**Owner:** Miami05 (solo) · **Date:** 2026-12-01 · **Status:** draft for approval
+**Owner:** Miami05 (solo) · **Date:** 2026-12-01 · **Status:** approved; Phase 2 built, v0.1.0 alpha ready (2026-12-04)
 
 ## 1. Intent — why this exists
 
