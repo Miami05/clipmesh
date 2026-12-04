@@ -6,11 +6,16 @@ name: Release
 #   git tag v0.1.0 && git push origin v0.1.0
 #
 # The builds are unsigned (see the README for the SmartScreen / Gatekeeper steps).
-# "Run workflow" (workflow_dispatch) builds the installers as artifacts only.
+# "Run workflow" (workflow_dispatch), and a pull request that changes the release
+# setup, build the installers as artifacts only (to test them before a tag).
 
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - apps/tray/tauri.conf.json
   workflow_dispatch:
 
 permissions:
