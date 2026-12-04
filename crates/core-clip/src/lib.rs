@@ -60,6 +60,8 @@ impl<T: Clipboard + ?Sized> Clipboard for &mut T {
 pub struct MemClipboard {
     inner: Arc<Mutex<Option<String>>>,
     sensitive: Arc<std::sync::atomic::AtomicBool>,
+    /// Counts every write, like the OS change counters.
+    changes: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl MemClipboard {
@@ -75,6 +77,10 @@ impl Clipboard for MemClipboard {
         self.sensitive.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn change_token(&mut self) -> Option<u64> {
+        Some(self.changes.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     fn set_secret(&mut self, text: &str) -> anyhow::Result<()> {
         self.set_text(text)?;
         self.set_sensitive(true);
@@ -87,6 +93,8 @@ impl Clipboard for MemClipboard {
             .lock()
             .map_err(|_| anyhow::anyhow!("clipboard lock poisoned"))? = None;
         self.set_sensitive(false);
+        self.changes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 
@@ -103,15 +111,26 @@ impl Clipboard for MemClipboard {
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("clipboard lock poisoned"))? = Some(text.to_owned());
+        self.changes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 }
 
 /// Remembers the last clip seen (local or remote) by hash, so that the same text is
 /// sent only once and a clip received from a peer is never sent back.
+///
+/// With the clipboard's change token, copying the same text *again* counts as a
+/// new copy (the other device may have replaced or cleared it meanwhile), but
+/// only for a local copy: a clip received from a peer is never sent back, even
+/// if the token moves later.
 #[derive(Default)]
 pub struct LoopGuard {
     last: Option<blake3::Hash>,
+    /// The last clip came from a peer.
+    remote: bool,
+    /// The clipboard's change token when `last` was last confirmed.
+    token: Option<u64>,
 }
 
 impl LoopGuard {
@@ -126,7 +145,31 @@ impl LoopGuard {
             return false;
         }
         self.last = Some(h);
+        self.remote = false;
         true
+    }
+
+    /// Records the clipboard's change token for what is on it now (after a write
+    /// or a seed), so that only a later change counts as a copy.
+    pub fn set_token(&mut self, token: Option<u64>) {
+        if token.is_some() {
+            self.token = token;
+        }
+    }
+
+    /// Call on every look at the clipboard with its text and change token. If the
+    /// user copied the same text as the last local copy again (the token moved),
+    /// it counts as new.
+    pub fn sync_token(&mut self, text: &str, token: Option<u64>) {
+        let Some(t) = token else { return };
+        if let Some(old) = self.token
+            && old != t
+            && !self.remote
+            && self.last == Some(blake3::hash(text.as_bytes()))
+        {
+            self.last = None;
+        }
+        self.token = Some(t);
     }
 
     /// True if `text` would count as a new local copy (does not record it).
@@ -138,12 +181,14 @@ impl LoopGuard {
     /// with what the clipboard now actually holds (it may differ from what was sent).
     pub fn applied_remote(&mut self, text: &str) {
         self.last = Some(blake3::hash(text.as_bytes()));
+        self.remote = true;
     }
 
     /// Call when the clipboard is seen empty or holding non-text, so that copying the
     /// same text again later counts as a new copy.
     pub fn reset(&mut self) {
         self.last = None;
+        self.remote = false;
     }
 }
 
@@ -184,6 +229,31 @@ mod tests {
         assert!(g.local_change("a"));
         g.reset();
         assert!(g.local_change("a"));
+    }
+
+    #[test]
+    fn copying_the_same_text_again_counts_as_new() {
+        let mut g = LoopGuard::default();
+        g.sync_token("a", Some(1));
+        assert!(g.local_change("a"));
+        // Same look again: nothing new.
+        g.sync_token("a", Some(1));
+        assert!(!g.is_new("a"));
+        // Copied again: the token moved.
+        g.sync_token("a", Some(2));
+        assert!(g.local_change("a"));
+        // Without a token, only the text counts.
+        g.sync_token("a", None);
+        assert!(!g.local_change("a"));
+    }
+
+    #[test]
+    fn a_received_clip_is_not_sent_back_when_the_token_moves() {
+        let mut g = LoopGuard::default();
+        g.applied_remote("from peer");
+        g.set_token(Some(5));
+        g.sync_token("from peer", Some(6));
+        assert!(!g.local_change("from peer"));
     }
 
     #[test]
