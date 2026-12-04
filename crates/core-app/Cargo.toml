@@ -12,8 +12,8 @@ anyhow = "1"
 arboard = { version = "3", default-features = false }
 blake3 = "1"
 core-crypto = { path = "../core-crypto" }
-core-clip = { version = "0.0.1", path = "../core-clip" }
-core-net = { version = "0.0.1", path = "../core-net" }
+core-clip = { version = "0.1.0", path = "../core-clip" }
+core-net = { version = "0.1.0", path = "../core-net" }
 gethostname = "1"
 iroh = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }

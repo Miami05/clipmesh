@@ -229,7 +229,35 @@
 - Check the Windows notification after a real install (AUMID / Start-menu shortcut registered by the installer, see 2d.3 "Not done").
 - Afterwards: an iroh Discord post, This Week in Rust, r/rust, and a grant application (Prototype Fund / NLnet when a call opens).
 
+**As built (2026-12-04):**
+- `apps/tray/tauri.conf.json`: bundle active, targets `nsis` + `dmg`, NSIS `installMode: currentUser`, macOS minimum 11.0 with an ad-hoc signature (`signingIdentity: "-"`, so Apple silicon offers "Open Anyway" instead of "damaged"). The version comes from Cargo (`0.1.0`).
+- `.github/workflows/release.yml`:
+  - Runs on a `v*` tag, or by hand (artifacts only).
+  - Windows builds the NSIS installer, macOS the universal `.dmg` (both targets), each after `cargo test --locked`. The Tauri CLI is pinned with `npx @tauri-apps/cli@2.13.0`, matching tauri 2.13.0 in Cargo.lock.
+  - An ubuntu job writes `SHA256SUMS.txt` and creates a **draft prerelease**, with notes from `docs/release-notes/<tag>.md`; it fails if that file is missing.
+- Rewritten for 0.1: the README (install with SmartScreen/Gatekeeper clicks, use, limits, how it works), SECURITY.md (what is protected, what is not) and `docs/release-notes/v0.1.0.md`.
+- Local check: `npx @tauri-apps/cli@2.13.0 build --bundles nsis` produces `clipmesh_0.1.0_x64-setup.exe` (5.8 MiB).
+
 ## Open decisions (owner)
 
 - Signing: **unsigned v0.1** (recommended) vs paying for certificates now (Apple 99 €/yr; a Windows certificate costs more).
 - Name/icon: keep "clipmesh" plus a simple generated icon for v0.1.
+
+**Owner end-to-end test with installed apps (2026-12-04):**
+- Installed Windows app ↔ Mac app (dmg built locally). Copies go both ways.
+- Windows → Mac password sync works (first time tested in this direction).
+- The **Windows "Password not sent" toast appears** after a real install (AUMID shortcut OK).
+- **Found: browser passwords are not recognised.**
+  - A real password copied from Edge's password manager on Windows reached the Mac with passwords **off** on Windows.
+  - The clip had no marker formats (only UnicodeText/Text), so it counted as normal text; it was also not cleared after 30 s.
+  - For v0.1 this is documented prominently (README warning box, SECURITY.md, release notes): Pause before copying one.
+- The **macOS "Password not sent" notification appears** (Mac on, Windows off, after the owner allowed clipmesh notifications). An earlier "no notification" happened because passwords were off on the Mac, so there was nothing to warn about.
+
+## Next after v0.1 — 2f: browser passwords (owner, 2026-12-04)
+
+- Goal: recognise passwords copied from the password managers of **Edge, Chrome, Firefox and Safari**, and from websites, on Windows and macOS. Do not sync them unless *Also sync passwords* is on on both sides, and then send them marked and cleared after 30 s.
+- Ideas to evaluate:
+  - Windows: the foreground window or process when the clipboard changes (as macOS already does with `lsappinfo`), plus the window title / URL of the browser's password page (`edge://wallet/passwords`, `chrome://password-manager`, `about:logins`), which is localized and fragile.
+  - Check which browsers mark copies at all (Chromium's confidential clipboard data on some platforms), and whether a page can mark a copy.
+  - Heuristic: a short single-word clip copied from a browser shortly after an autofill.
+- Must fail closed where unsure, and never block normal copies from browsers.
